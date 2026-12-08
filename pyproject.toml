@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "good-internet"
+version = "0.1.0"
+description = "Bit-exact, CPU-only neural lossless file transfer over TCP"
+requires-python = ">=3.10"
+dependencies = [
+    "constriction==0.5.0",
+    "zstandard>=0.22",
+    "numpy>=1.26",
+    "tqdm>=4.66",
+]
+
+[project.scripts]
+goodnet = "cli:main"
+
+[tool.setuptools]
+py-modules = ["codec", "net", "cli", "bench", "train"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
