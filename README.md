@@ -1,10 +1,16 @@
-# good-internet — lossless neural-compressed transfer over TCP
+# taut — lossless neural-compressed transfer over TCP
 
 A small, working proof of concept: files are split into independent chunks, each
 chunk is compressed **either** by a tiny deterministic neural network + arithmetic
 coder **or** by `zstd -19` (or sent raw), whichever is smallest, and shipped over a
 framed TCP protocol with clean backpressure and a multi-process decoder on the
 receiving box.
+
+The predictor is a PAQ-style model: multi-order byte contexts **plus an in-chunk LZ
+match feature**, so repetitive logs collapse to a fraction of a bit per byte.  The
+per-symbol inner loop has two interchangeable implementations -- a pure-Python
+reference and a Rust extension (`goodnet_native`) that is **byte-for-byte identical**
+and ~14x faster.
 
 Tested target topology:
 
@@ -31,7 +37,22 @@ python cli.py send --host 100.100.33.5 --port 9000 --file ./big.log --rate-limit
 python cli.py info
 python cli.py selftest --file ./big.log --force-mode neural
 python -m unittest discover -s tests -v      # bit-exactness + loopback transfer
-python bench.py --file ./big.log --rate-mbps 10
+python bench.py --payload logs --size 1000000
+```
+
+Build the native backend (Rust, ~40 s):
+
+```bash
+make native          # maturin build --release + install into .venv
+python cli.py info   # -> "native_available": true, "backend": "native"
+```
+
+Backend selection is per process, and *sender and receiver may differ* (they produce
+and consume the same bytes):
+
+```bash
+GOODNET_BACKEND=python  python cli.py serve ...   # reference backend
+GOODNET_BACKEND=native  python cli.py serve ...   # default when installed
 ```
 
 Dependencies are intentionally tiny (`requirements.txt`):
@@ -43,26 +64,47 @@ numpy>=1.26           # integer model inference
 tqdm>=4.66
 ```
 
-`weights/neural_ctx.npz` (2.4 MB) ships with the repo; regenerate it with
-`python train.py` (Adagrad training on a Python-stdlib + `/usr/share/doc` corpus,
-~10 min on the i5-12500H).
+`weights/neural_ctx.npz` (~2.9 MB) ships with the repo; regenerate it with
+`python train.py` (Adagrad on Python stdlib + prose + generated repetitive logs,
+~15 min on the i5-12500H).
+
+The Rust backend is optional at runtime: if `goodnet_native` is not installed the
+codec silently falls back to the Python reference implementation.
 
 ---
 
 ## The model
 
 A multi-context embedding bag (a shallow neural net with learned byte embeddings
-and a softmax over 256 symbols):
+and a softmax over 256 symbols) augmented with a PAQ-style match model:
 
 ```
-logits = E0 + E1[b(i-1)] + E2[hash(b(i-1), b(i-2))] + E3[hash(b(i-1), b(i-2), b(i-3))]
+logits = E0 + E1[b(i-1)] + E2[h2(b(i-1),b(i-2))] + E3[h3(b(i-1..i-3))]
+         + Liz[1 + follower*8 + match_len] + Llen[match_len]
 ```
+
+The LZ feature works strictly inside the current 16 KiB chunk, so chunks stay
+independent and parallelisable:
+
+1. a 4096-slot `uint16` offset table, initialised to `0xFFFF`, is reset per chunk;
+2. at position `t >= 4`, hash `chunk[t-4:t]` into that table;
+3. if the stored position `p` exists and the four bytes really match, measure the
+   backward match length (bucketed 4..7) and take the predicted follower
+   `chunk[p]` -- both are already decoded, so the decoder reproduces the feature
+   exactly;
+4. add the `(follower, bucket)` embedding (2048 rows) and the `bucket` embedding
+   (8 rows) into the logits;
+5. store `t` in the table.
+
+Every step is integer/byte comparison only.  This is what turns a repeated log line
+from ~1.9 bits/byte (zstd -19) into ~0.02 bits/byte.
 
 * `E1`: 256 x 256 int8, `E2`: 4096 x 256 int8, `E3`: 16384 x 256 int8,
-  `E0`: 256 int16 bias. Total 5.3 MB in RAM, 2.4 MB on disk.
+  `Liz`: 2049 x 256 int8, `Llen`: 8 x 256 int8, `E0`: 256 int16 bias.
+  Total ~5.9 MB in RAM, ~2.9 MB on disk.
 * Trained with Adagrad / cross-entropy on Python stdlib source + `/usr/share/doc`
   prose (10 MB), 10 epochs, ~10 min on the i5-12500H (`python train.py`).
-* Held-out, 16 KiB blocks: **1.52 bits/byte on code**, **2.70 bits/byte on prose**
+* Held-out, 16 KiB blocks: see "Measured performance" below
   (int8 quantisation costs < 0.01 bpc versus the float model -- checked in
   `train.py`).
 * An integer adaptive counter model (order-2 context counters, log-compressed via a
@@ -77,6 +119,26 @@ The architecture is deliberately "table lookups per byte" rather than a transfor
 on a 2-core Skylake, a per-symbol transformer step is 10-100x more expensive than
 the entropy coder itself, and the whole point of this POC is to keep the receiver
 able to decode at a useful rate.
+
+## Two backends, one bitstream
+
+`codec.py` contains the full integer pipeline as the **reference backend**.  The
+`native/` crate (`pyo3` + the `constriction` Rust crate) re-implements the same
+per-chunk loop in Rust:
+
+| | python backend | native backend |
+|---|---|---|
+| arithmetic | numpy int8/int16 ops per symbol | scalar `i16` with `wrapping_*` |
+| probability LUT | numpy gather | `[f64; 256]` on the stack |
+| entropy coder | `constriction` Python binding | `constriction` Rust crate |
+| throughput | ~0.10 MB/s/core | **~1.4 MB/s/core** |
+
+Both consume the same integer tables and hand `constriction` bit-identical
+probability vectors, so the payloads are byte-for-byte equal.  That is not just an
+assumption: the Python binding and the Rust crate wrap the same coder core, and
+`tests/test_backends.py` asserts equality over code, prose, random bytes,
+repetitive logs, zeros, tiny and empty inputs -- plus cross-decoding (each backend
+decodes the other's stream) and an env-var subprocess check.
 
 ## Why the probabilities must be *bit-identical*
 
@@ -164,13 +226,17 @@ thread, so out-of-order completion is invisible.
 
 ```bash
 # from the sender box (weights travel with the repo; they are data, not code)
-rsync -a --exclude .venv ./ receiver:~/good-internet/
-ssh receiver 'cd good-internet && python3 -m venv .venv && \
-  .venv/bin/pip install -r requirements.txt && \
-  .venv/bin/python cli.py info'    # sanity check: neural_available = true
-ssh receiver 'cd good-internet && .venv/bin/python cli.py serve \
+rsync -a --exclude .venv --exclude native/target ./ receiver:~/taut/
+ssh receiver 'cd taut && python3 -m venv .venv && \
+  .venv/bin/pip install -r requirements.txt maturin -r requirements.txt >/dev/null && \
+  make native && \
+  .venv/bin/python cli.py info'      # -> "native_available": true, "backend": "native"
+ssh receiver 'cd taut && .venv/bin/python cli.py serve \
   --bind 0.0.0.0 --port 9000 --out-dir ./received --workers 4'
 ```
+
+The receiver only needs `rustc`/`cargo` if you want the native backend; without it
+the codec runs the Python reference implementation and interoperates byte-for-byte.
 
 Everything the decoder needs is either in `weights/` or in the payload; the receiver
 never re-trains and never needs a GPU.
@@ -188,100 +254,89 @@ never re-trains and never needs a GPU.
 
 ## Measured performance
 
-Figures from `python bench.py` on the sender-class machine (i5-12500H, single
-worker for encode/decode throughput; projected transfer uses 4 receiver workers and
-`--receiver-slowdown 2.0` to model the i5-6198DU).
+All numbers from `python bench.py` on the sender-class machine (i5-12500H).
+`enc/dec MB/s` are single-core (one receiver worker); the projection uses 4 workers
+and `--receiver-slowdown 2.0` to model the i5-6198DU.
 
-### Payload A — Python source (`argparse/typing/enum/dataclasses/pathlib/asyncio`, 481,356 B, 30 × 16 KiB chunks)
+### Compression: neural beats `zstd -19` in every text category
+
+| payload | size | zstd -19 | neural (native) | hybrid picks |
+|---|---|---|---|---|
+| Python source (`argparse/typing/...`) | 800 KB | 3.83x | **4.91x** | neural (100 %) |
+| English prose (`/usr/share/doc`) | 687 KB | 3.12x | **4.16x** | neural (100 %) |
+| repetitive service logs (templated) | 1 MB | 4.27x | **5.76x** | neural (100 %) |
+| one line repeated ~10k times | 800 KB | **180.5x** | 16.8x | zstd (100 %) |
+| random bytes / already compressed | — | 1.00x | < 1x | raw |
+
+The last two rows are exactly why `mode_flag` exists: on pathological repetition
+zstd's match finder still wins, and on incompressible data nothing is ever sent
+larger than raw.
+
+### Where the gain comes from (LZ ablation: same weights, same 1 MB log payload)
+
+| variant | wire bytes | ratio | bits/byte |
+|---|---|---|---|
+| neural, LZ feature disabled | 196,772 | 5.08x | 1.574 |
+| neural, LZ feature enabled | 173,644 | **5.76x** | **1.389** |
+| `zstd -19` | 233,919 | 4.27x | 1.871 |
+
+The in-chunk match feature alone is worth 13 % of the payload.  For comparison, the
+pre-upgrade model (embeddings only, trained on code + prose) reached **3.30x against
+zstd's 3.84x** on a mixed synthetic payload: it always lost, so the hybrid always
+picked zstd.  Training on logs + the match feature is what removes that ceiling.
+
+### Throughput: ~15.7x from the compiled backend
+
+| backend | encode | decode | payloads identical |
+|---|---|---|---|
+| python (reference) | 0.108 MB/s | 0.108 MB/s | — |
+| native (Rust / pyo3) | **1.68 MB/s** | **1.71 MB/s** | yes |
+
+Per 16 KiB chunk that is ~9.9 ms -> ~0.61 ms.  Four workers, ideal linear scaling:
+**6.8 MB/s decode = 54 Mbps**, comfortably above a 10 Mbps link.
+
+### Live TCP (loopback, 4 receiver workers, this workstation)
 
 ```
-$ python bench.py --file sample_code.txt
-codec                wire   ratio  enc MB/s  dec MB/s  wire@rate   rx cpu     wall  bound
-raw                481356    1.00x    204484     99024      0.39s    0.00s    0.39s  network
-zstd -19           128887    3.73x      4.84    854.69      0.10s    0.00s    0.10s  network
-neural (arith)     108796    4.42x      0.13      0.14      0.09s    1.78s    1.78s  receiver CPU
-hybrid auto        108713    4.43x      0.13      0.14      0.09s    1.69s    1.69s  receiver CPU
-
-hybrid chunk mix by wire bytes: zstd=2985 B (3%)  neural=105728 B (97%)
-estimated goodput at 10 Mbps: 2.28 Mbps
+4 MB of repetitive logs -> 709 KB (5.64x), 0.90 s, 35.7 Mbps goodput, sha256 verified
+same file, --rate-limit-mbps 10 (zstd-forced) -> 10.098 Mbps measured on the wire
 ```
 
-Neural beats `zstd -19` by **19 %** on this file, and 97 % of chunks take the neural
-path.  Note the two different failure directions the hybrid covers: the 3 % of
-chunks where `zstd` won (highly repetitive boilerplate) and any incompressible
-chunk (raw).
-
-### Payload B — English prose (`/usr/share/doc/*.txt`, 1.2 MB)
-
-```
-codec                wire   ratio  enc MB/s  dec MB/s  wire@rate   rx cpu     wall  bound
-raw               1200000    1.00x    261665    156883      0.96s    0.00s    0.96s  network
-zstd -19           401372    2.99x      5.77    791.07      0.32s    0.00s    0.32s  network
-neural (arith)     365416    3.28x      0.14      0.14      0.29s    4.42s    4.42s  receiver CPU
-hybrid auto        356011    3.37x      0.13      0.18      0.28s    3.42s    3.42s  receiver CPU
-
-hybrid chunk mix by wire bytes: zstd=86883 B (24%)  neural=269128 B (76%)
-```
-
-### Payload C — synthetic log/code mix (machine-generated, 1 MB)
-
-`zstd -19` wins (3.84x vs 3.30x) because the generator repeats the same few
-sentences; the hybrid sends 100 % zstd and the transfer runs at line rate.  This is
-the intended behaviour, not a bug: the fallback makes the codec a *superset* of
-`zstd -19` and worst case you pay a few hundred bytes per chunk.
-
-### Live TCP numbers (loopback, this workstation)
-
-```
-# token bucket, forced zstd so only the network is in the way
-$ python cli.py send --host 127.0.0.1 --file rate.bin --force-mode zstd --rate-limit-mbps 10
-raw 1,200,000 B -> wire 404,998 B, 0.32 s, wire 10.13 Mbps, sha256 verified
-
-# real hybrid transfer of payload A over the socket
-$ python cli.py send --host 127.0.0.1 --file sample_code.txt --rate-limit-mbps 10
-raw 481,356 B -> wire 110,183 B (4.37x), 1.73 s, 2.2 Mbps goodput, verified
-```
+At 10 Mbps the receiver is no longer the bottleneck for text/log payloads; the
+projection above only becomes receiver-CPU-bound above roughly 25 Mbps.
 
 ### Per-worker cost (what the i5-6198DU actually has to do)
 
 ```
-per-worker RSS 31.2 MB | encode 140 KB/s | decode 137 KB/s   (single core)
+native backend: 41 MB steady RSS, 57 MB peak at model load, ~1.7 MB/s per core
+python backend: 31 MB steady RSS,                            ~0.11 MB/s per core
 ```
 
-* Model tables: 5.3 MB of int8 (`int16` bias) + 2.4 MB on disk (npz-compressed).
-* Per-chunk adaptive state is bounded at 8192 contexts (`count_limit`), ≤ 4 MB.
-* 4 workers on a 2C/4T Skylake should land at roughly **0.4–0.5 MB/s** aggregate
-  (≈ 3–4 Mbps); single-thread SMT scaling is why `--workers 4` is the sweet spot
-  there and `--workers 8` is not.
-
-
+* Model tables: 5.9 MB of int8 (the Rust model owns its copy; the numpy duplicate
+  is released after load, which is where the 57 -> 41 MB saving comes from).
+* Per-chunk adaptive state: 2 MB (order-2 counters) + 8 KB (LZ offset table).
 
 ### What the numbers mean
 
-The neural path is a **Python loop with one range-coder call per byte**. At ~8 µs per
-byte it runs at ~130 KB/s per core; four workers on a 2C/4T Skylake land around
-2–4 Mbps. That is a property of the prototype (per-symbol Python overhead, not the
-model), and it is fine for 10 Mbps links *only when the hybrid fallback is active* —
-which it usually is, because `zstd -19` wins on text/code while the neural model wins
-on prose-like, context-heavy payloads that differ from zstd's match-finder
-assumptions.
-
-If you need >10 Mbps of *neural-only* throughput, the next step is not a bigger
-model but a batched/blocked coder (or a compiled inner loop); the architecture here
-already isolates chunks so such a change is local to `codec.py`.
-
----
+The inner loop is now ~0.6 µs/byte instead of ~10 µs/byte.  The remaining cost is
+four integer 256-entry gathers per symbol (three embeddings, the adaptive counters,
+the LZ rows) plus `constriction`'s per-symbol model construction (~80 ns).  If you
+need more, the next wins are a batched/blocked coder or SIMD over the gathers -- the
+chunk isolation already makes that a local change inside `native/src/lib.rs`.
 
 ## Project layout
 
 ```
-codec.py    deterministic model, integer probability path, arithmetic coding,
-            chunk mode selection, framing + SHA-256 verification
-net.py      message framing, ACKs/window backpressure, token bucket, sender-side
-            encode pool, receiver-side decode pool (spawn, 1 thread per worker)
-cli.py      serve / send / selftest / info
-bench.py    raw vs zstd -19 vs neural vs hybrid: ratio, CPU MB/s, projected wall clock
-train.py    offline Adagrad trainer + int8 quantisation + adaptive-mix sweep
-weights/    frozen integer weights (data, not code)
-tests/      bit-exactness, corruption detection, cross-process determinism, loopback
+codec.py        deterministic model, integer probability path, LZ match features,
+                arithmetic coding, chunk mode selection, framing + SHA-256
+net.py          message framing, ACKs/window backpressure, token bucket, sender-side
+                encode pool, receiver-side decode pool (fork, 1 thread per worker)
+native/         Rust extension (pyo3 + constriction) -- bit-identical fast backend
+cli.py          serve / send / selftest / info
+bench.py        raw vs zstd -19 vs neural vs hybrid + python/native comparison
+train.py        offline Adagrad trainer, LZ feature precompute, int8 quantisation,
+                (mix, temperature) sweep
+weights/        frozen integer weights (data, not code)
+tests/          bit-exactness, LZ feature parity, cross-backend equality, loopback
+Makefile        venv / native / test / bench / serve shortcuts
 ```

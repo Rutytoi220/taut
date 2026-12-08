@@ -17,9 +17,9 @@ which pushes back through TCP.  No unbounded queues anywhere.
 
 Parallel independent chunking
 -----------------------------
-Each chunk is decoded by a *separate* process (`spawn` context), each pinned to a
-single compute thread, so 4 workers use up to 4 cores and never share model state.
-Chunks are independent by construction (the codec resets model state per chunk).
+Each chunk is decoded by a *separate* process, each pinned to a single compute
+thread, so 4 workers use up to 4 cores and never share model state.  Chunks are
+independent by construction (the codec resets model state per chunk).
 """
 
 from __future__ import annotations
@@ -105,7 +105,7 @@ class TokenBucket:
         self._lock = threading.Lock()
 
     def consume(self, n: int) -> float:
-        """Block until `n` bytes may be sent; returns bytes*8 / elapsed-rate stats."""
+        """Block until `n` bytes may be sent; returns seconds slept."""
         if self.rate is None:
             return 0.0
         n = min(n, int(self.capacity))
@@ -119,15 +119,14 @@ class TokenBucket:
                     self.tokens -= n
                     return slept
                 need = (n - self.tokens) / self.rate
-                # Sleep in small slices so Ctrl-C stays responsive.
-                time.sleep(min(need, 0.05))
+                time.sleep(min(need, 0.05))   # keep Ctrl-C responsive
                 slept += need
 
 
 # ------------------------------------------------------- process pool setup ----
 def _worker_init() -> None:
     # One compute thread per worker: deterministic and avoids oversubscription on
-    # the 2-core / 4-thread receiver.
+    # a 2-core / 4-thread receiver.
     for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
                 "NUMEXPR_NUM_THREADS"):
         os.environ[var] = "1"
@@ -151,11 +150,11 @@ def make_pool(workers: int) -> cf.ProcessPoolExecutor:
     """Worker pool for chunk coding.
 
     `fork` is deliberate: it is the only start method that does not re-import the
-    caller's `__main__` in every worker (spawn/forkserver both do, which breaks when
-    the pool is created from a library, a test runner or a threaded server).  The
-    codec is stateless per call and loads its weights lazily, so a forked worker is
-    safe; workers are created before any connection threads spin up.
-    Override with ``GOODNET_START_METHOD=spawn`` (or `forkserver`) if you need it.
+    caller's `__main__` in every worker (spawn and forkserver both do, which breaks
+    when the pool is created from a library, a test runner or a threaded server).
+    The codec is stateless per call, so a forked worker is safe; workers are created
+    before any connection threads spin up.
+    Override with ``GOODNET_START_METHOD=spawn`` (or `forkserver`) if needed.
     """
     method = os.environ.get("GOODNET_START_METHOD", "fork")
     try:
@@ -201,14 +200,15 @@ def send_file(
     if hello.get("type") != "ready":
         raise ProtocolError(f"server refused session: {hello}")
 
-    stop = threading.Event()
     failure: list = []
     completion: dict = {}
     draw_done = threading.Event()
     acked = 0
+    acked_lock = threading.Lock()
+    stop = threading.Event()
     slots = threading.Semaphore(window)
     # Keep the burst window small (a couple of chunks) so that a 10 Mbps test
-    # actually measures 10 Mbps instead of a one-shot 2 MB burst.
+    # actually measures 10 Mbps instead of a one-shot burst.
     bucket = TokenBucket(None if not rate_limit_mbps else rate_limit_mbps * 1e6,
                          max(32 * 1024, chunk_size * 2))
 
@@ -241,7 +241,6 @@ def send_file(
     reader = threading.Thread(target=ack_reader, name="ack-reader", daemon=True)
     reader.start()
 
-    acked_lock = threading.Lock()
     file_hash = hashlib.sha256()
     started = time.monotonic()
     sent_payload = 0
@@ -327,8 +326,10 @@ def send_file(
         "chunks": total_chunks, "elapsed_s": elapsed,
         "mbps": (size * 8 / 1e6) / elapsed if elapsed else 0.0,
         "wire_mbps": (sent_payload * 8 / 1e6) / elapsed if elapsed else 0.0,
-        "sha256": result.get("sha256"), "verified": result.get("sha256") == file_hash.hexdigest(),
+        "sha256": result.get("sha256"),
+        "verified": result.get("sha256") == file_hash.hexdigest(),
         "mode_bytes": result.get("mode_bytes", {}),
+        "backend": codec.backend_name(),
     }
 
 
@@ -355,7 +356,7 @@ def _serve_conn(conn: socket.socket, addr, out_dir: str, pool: cf.ProcessPoolExe
     size = int(hello["size"])
     total_chunks = int(hello.get("chunks", 0))
     send_json(conn, {"type": "ready", "chunk_size": hello.get("chunk_size"),
-                     "workers": pool._max_workers})
+                     "workers": pool._max_workers, "backend": codec.backend_name()})
 
     os.makedirs(out_dir, exist_ok=True)
     part_path = os.path.join(out_dir, name + ".part")
@@ -438,6 +439,7 @@ def _serve_conn(conn: socket.socket, addr, out_dir: str, pool: cf.ProcessPoolExe
         except OSError:
             pass
         raise
+
     elapsed = time.monotonic() - t0
     send_json(conn, {
         "type": "complete", "path": os.path.abspath(final_path), "bytes": received,
@@ -466,7 +468,8 @@ def serve(
     srv.bind((bind, port))
     srv.listen(8)
     print(f"[serve] listening on {bind}:{port}  out={os.path.abspath(out_dir)} "
-          f"workers={workers} inflight={max_inflight}", flush=True)
+          f"workers={workers} inflight={max_inflight} backend={codec.backend_name()}",
+          flush=True)
 
     try:
         while True:

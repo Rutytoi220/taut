@@ -21,7 +21,7 @@ The predictor is a multi-context embedding bag trained with cross-entropy SGD
 `weights/neural_ctx.npz`:
 
     logits = E0 + E1[b(i-1)] + E2[h2(b(i-1),b(i-2))] + E3[h3(b(i-1..i-3))]
-             + Liz[follower*8 + len] + Llen[len]          (PAQ-style LZ match)
+             + Liz[1 + follower*8 + len] + Llen[len]      (PAQ-style LZ match)
 
 `Liz`/`Llen` are driven by an in-chunk match tracker (4096-slot offset table over
 a 4-byte hash, reset at every chunk boundary).  This is what makes repetitive
@@ -34,7 +34,7 @@ Two interchangeable backends implement the identical integer pipeline:
 * `native` -- the `goodnet_native` Rust extension (pyo3 + the constriction Rust
   crate).  It is bit-identical by construction because both sides quantize with
   the same integer tables and the Rust and Python constriction bindings share a
-  coder core (`test_bitexact_backends` proves it on every test run).
+  coder core (`tests/test_backends.py` proves it).
 
 Select with ``GOODNET_BACKEND=python|native`` (default: native when available).
 
@@ -54,10 +54,8 @@ from typing import Iterator, Optional, Tuple
 import numpy as np
 import zstandard as zstd
 
-# --------------------------------------------------------------------------------------
 # constriction 0.5 exposes its submodules as attributes of the compiled extension
 # module rather than as importable Python submodules, hence the attribute access.
-# --------------------------------------------------------------------------------------
 import constriction
 
 _model = constriction.stream.model
@@ -126,16 +124,20 @@ LZ_TABLE_BITS = 12
 LZ_TABLE_SIZE = 1 << LZ_TABLE_BITS       # 4096 offset slots
 LZ_EMPTY = 0xFFFF                        # uint16 sentinel, as specified
 LZ_MIN_LEN = 4                           # 4-byte hash
-LZ_MAX_LEN = 7                           # bucket -> 4..7 after verification
+LZ_MAX_LEN = 7                           # bucket range after verification
 LZ_BUCKETS = 8
+LZ_ROWS = 1 + 256 * LZ_BUCKETS           # row 0 == "no match" (always zero)
 
 _H2_MUL1 = 0x9E3779B1
 _H2_MUL2 = 0x85EBCA6B
-_LZ_MUL = (0xC2B2AE35, 0x27D4EB2F)
 
 
 def lz_hash(b0: int, b1: int, b2: int, b3: int) -> int:
-    """32-bit hash of the last four bytes, folded to `LZ_TABLE_SIZE` slots."""
+    """Hash of the last four bytes, folded to `LZ_TABLE_SIZE` slots.
+
+    Kept identical in `codec` (both backends), `train.precompute_lz`, and the Rust
+    extension: multiply-xor, then mask.
+    """
     return ((b0 * 0xC2B2AE35) ^ (b1 * 0x27D4EB2F)
             ^ (b2 * 0x165667B1) ^ (b3 * 0x9E3779B1)) & (LZ_TABLE_SIZE - 1)
 
@@ -165,8 +167,10 @@ def native_available() -> bool:
 
 def default_backend() -> str:
     env = os.environ.get("GOODNET_BACKEND", "").strip().lower()
-    if env in ("python", "native"):
-        return env if (env == "python" or native_available()) else "python"
+    if env == "python":
+        return "python"
+    if env == "native":
+        return "native" if native_available() else "python"
     return "native" if native_available() else "python"
 
 
@@ -187,7 +191,7 @@ class NeuralByteModel:
             self.t2 = np.ascontiguousarray(w["t2"], dtype=np.int8)    # (n2, 256)
             self.t3 = np.ascontiguousarray(w["t3"], dtype=np.int8)    # (n3, 256)
             self.t_lz = (np.ascontiguousarray(w["t_lz"], dtype=np.int8)
-                         if "t_lz" in w else None)                    # (2048, 256)
+                         if "t_lz" in w else None)                    # (LZ_ROWS, 256)
             self.t_len = (np.ascontiguousarray(w["t_len"], dtype=np.int8)
                           if "t_len" in w else None)                   # (8, 256)
             self.count_lut = np.ascontiguousarray(w["count_lut"], dtype=np.int16)
@@ -208,6 +212,10 @@ class NeuralByteModel:
         self.count_limit = 8192  # bound per-chunk adaptive state
         assert self.n2 <= self.count_limit
 
+        # Small metadata that survives releasing the numpy tables.
+        self.has_lz = self.t_lz is not None
+        self.count_lut_max = int(self.count_lut.max())
+
         self.backend = (backend or default_backend()).lower()
         self._native = None
         if self.backend == "native":
@@ -224,6 +232,14 @@ class NeuralByteModel:
                     int(self.n2), int(self.n3), str(self.count_dtype),
                     int(self.count_limit),
                 )
+                # The Rust model owns its own copy of the tables; drop the numpy
+                # duplicates so a decoder worker stays lean (~6 MB saved).
+                self._release_tables()
+
+    def _release_tables(self) -> None:
+        self.t0 = self.t1 = self.t2 = self.t3 = None
+        self.t_lz = self.t_len = self.count_lut = None
+        self.prob_lut = None
 
     # -- context hashing (identical on both sides) --------------------------------------
     def _h2(self, b1: int, b2: int) -> int:
@@ -246,6 +262,8 @@ class NeuralByteModel:
     # -- pure-Python reference backend --------------------------------------------------
     def encode_python(self, data: bytes) -> bytes:
         """Compress one independent chunk (lossless, deterministic)."""
+        if self.t1 is None:
+            raise RuntimeError("python backend tables were released (native backend active)")
         n = len(data)
         if n == 0:
             return b""
@@ -253,7 +271,8 @@ class NeuralByteModel:
         t0, t_lz, t_len = self.t0, self.t_lz, self.t_len
         prob_lut, max_delta = self.prob_lut, self.max_delta
         clut = self.count_lut
-        counts = np.zeros((self.n2, 256), dtype=self.count_dtype)
+        count_max = self.count_max
+        counts = np.zeros((self.n2, 256), dtype=np.uint16)
         n2_mask, n3_mask = self.n2_mask, self.n3_mask
         enc = RangeEncoder()
         view = memoryview(data)
@@ -275,19 +294,21 @@ class NeuralByteModel:
                         and view[p - 3] == view[i - 3]
                         and view[p - 2] == view[i - 2]
                         and view[p - 1] == view[i - 1]):
-                    m = 4
-                    while (m < LZ_MAX_LEN and p - m >= 1 and i - m >= 1
-                           and view[p - m] == view[i - m]):
+                    m = LZ_MIN_LEN
+                    while (m < LZ_MAX_LEN and p - m - 1 >= 1 and i - m - 1 >= 1
+                           and view[p - m - 1] == view[i - m - 1]):
                         m += 1
-                    l += t_lz[view[p] * 8 + m]
+                    l += t_lz[1 + view[p] * 8 + m]
                     l += t_len[m]
-                lz_tab[h] = i
+                if i < LZ_EMPTY:
+                    lz_tab[h] = i
             row = counts[h2]
             l += clut[row]
             idx = np.subtract(np.int16(l.max()), l)
             np.minimum(idx, max_delta, out=idx)
             enc.encode(y, Categorical(prob_lut[idx], perfect=False))
-            row[y] += 1
+            if row[y] < count_max:
+                row[y] += 1
             b3 = b2
             b2 = b1
             b1 = y
@@ -295,6 +316,8 @@ class NeuralByteModel:
 
     def decode_python(self, payload: bytes, n: int) -> bytes:
         """Decompress `n` symbols from one chunk payload."""
+        if self.t1 is None:
+            raise RuntimeError("python backend tables were released (native backend active)")
         if n == 0:
             return b""
         comp = np.frombuffer(payload, dtype=np.uint32)
@@ -303,7 +326,8 @@ class NeuralByteModel:
         t0, t_lz, t_len = self.t0, self.t_lz, self.t_len
         prob_lut, max_delta = self.prob_lut, self.max_delta
         clut = self.count_lut
-        counts = np.zeros((self.n2, 256), dtype=self.count_dtype)
+        count_max = self.count_max
+        counts = np.zeros((self.n2, 256), dtype=np.uint16)
         n2_mask, n3_mask = self.n2_mask, self.n3_mask
         view = memoryview(bytearray(n))
         lz_tab = [LZ_EMPTY] * LZ_TABLE_SIZE
@@ -323,20 +347,22 @@ class NeuralByteModel:
                         and view[p - 3] == view[i - 3]
                         and view[p - 2] == view[i - 2]
                         and view[p - 1] == view[i - 1]):
-                    m = 4
-                    while (m < LZ_MAX_LEN and p - m >= 1 and i - m >= 1
-                           and view[p - m] == view[i - m]):
+                    m = LZ_MIN_LEN
+                    while (m < LZ_MAX_LEN and p - m - 1 >= 1 and i - m - 1 >= 1
+                           and view[p - m - 1] == view[i - m - 1]):
                         m += 1
-                    l += t_lz[view[p] * 8 + m]
+                    l += t_lz[1 + view[p] * 8 + m]
                     l += t_len[m]
-                lz_tab[h] = i
+                if i < LZ_EMPTY:
+                    lz_tab[h] = i
             row = counts[h2]
             l += clut[row]
             idx = np.subtract(np.int16(l.max()), l)
             np.minimum(idx, max_delta, out=idx)
             y = dec.decode(Categorical(prob_lut[idx], perfect=False))
             view[i] = y
-            row[y] += 1
+            if row[y] < count_max:
+                row[y] += 1
             b3 = b2
             b2 = b1
             b1 = y
@@ -370,6 +396,11 @@ def neural_available() -> bool:
 
 _ZC = zstd.ZstdCompressor(level=ZSTD_LEVEL_FALLBACK)
 _ZD = zstd.ZstdDecompressor()
+
+
+def backend_name() -> str:
+    model = get_model()
+    return "python" if model is None else model.backend
 
 
 # --------------------------------------------------------------------------------------

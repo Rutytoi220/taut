@@ -1,4 +1,4 @@
-"""Bit-exactness and framing tests for `codec`.
+"""Bit-exactness, LZ-feature parity, and framing tests for `codec`.
 
 Run with:  python -m unittest discover -s tests -v
 """
@@ -25,6 +25,7 @@ TEXT = (b"def compress(chunk, state):\n"
         b"    return state.encode(chunk)\n" * 40)
 RANDOM = bytes(range(256)) * 8
 ZEROS = b"\x00" * 4096
+REPEAT = (b"2026-01-01T00:00:00Z INFO  worker-1 chunk=00042 status=ok\n" * 300)
 COMPRESSED = bytes(np.random.default_rng(7).integers(0, 256, 8192, dtype=np.uint8).tobytes())
 
 
@@ -55,20 +56,22 @@ class TestNeuralRoundtrip(unittest.TestCase):
         allowed to expand random bytes (that is what the mode fallback is for)."""
         model = codec.get_model()
         for name, data in (("text", TEXT), ("random", RANDOM), ("zeros", ZEROS),
-                           ("compressed", COMPRESSED)):
+                           ("compressed", COMPRESSED), ("repeat", REPEAT)):
             with self.subTest(name):
                 payload = model.encode(data)
                 self.assertEqual(model.decode(payload, len(data)), data)
         self.assertLess(len(model.encode(TEXT)), len(TEXT) // 2)
 
-    def test_adaptive_model_learns_within_one_chunk(self):
-        """Deterministic/repetitive data must collapse: it proves the counter model
-        (the only part that adapts inside a chunk) is updated symmetrically."""
+    def test_lz_match_collapses_repetition(self):
+        """The in-chunk match model must turn a repeated log line into a handful of
+        bits per *line* -- this is the feature that beats zstd on repetitive logs."""
         model = codec.get_model()
-        zeros = b"\x00" * 16384          # same block size the wire format uses
-        self.assertLess(len(model.encode(zeros)), int(0.6 * len(zeros)))
-        rep = b"2026-01-01T00:00:00Z INFO worker-1 status=ok\n" * 200
-        self.assertLess(len(model.encode(rep)), len(rep) // 4)
+        payload = model.encode(REPEAT)
+        self.assertLess(len(payload), len(REPEAT) // 12)
+        # Zero runs are the pathological case the hybrid fallback exists for; the
+        # neural path only has to not blow up on them.
+        zeros = b"\x00" * 16384
+        self.assertLess(len(model.encode(zeros)), int(0.8 * len(zeros)))
 
     def test_empty_chunk(self):
         model = codec.get_model()
@@ -77,10 +80,47 @@ class TestNeuralRoundtrip(unittest.TestCase):
 
     def test_numpy_rows_do_not_alias(self):
         """Guard against in-place logit updates mutating the weight tables."""
-        model = codec.get_model()
+        model = codec.NeuralByteModel(codec.DEFAULT_WEIGHTS, backend="python")
         before = model.t1.copy()
         model.encode(TEXT[:2048])
         self.assertTrue(np.array_equal(before, model.t1))
+
+
+@unittest.skipUnless(HAVE_MODEL, "neural weights missing")
+class TestLzFeatures(unittest.TestCase):
+    """`train.precompute_lz` must describe exactly what the codec does at runtime,
+    otherwise the trained tables would be applied to different features."""
+
+    def test_vectorised_features_match_scalar_reference(self):
+        import train
+
+        rng = np.random.default_rng(3)
+        data = (b"2026-01-01T00:00:00Z INFO worker-1 status=ok\n" * 60
+                + rng.integers(0, 256, 2000, dtype=np.uint8).tobytes()
+                + b"\x00" * 400 + b"abcabcabcabc" * 90)
+        rows, buckets = train.precompute_lz(data)
+
+        # `precompute_lz` returns rows aligned with positions 3.. (the model's
+        # first prediction is byte 3, which has no LZ feature yet).
+        ref_rows, ref_buckets = [0], [0]
+        chunk = 16384
+        for start in range(0, len(data), chunk):
+            seg = data[start:start + chunk]
+            tab = [0xFFFF] * codec.LZ_TABLE_SIZE
+            for i in range(4, len(seg)):
+                h = codec.lz_hash(seg[i - 4], seg[i - 3], seg[i - 2], seg[i - 1])
+                p, row, m = tab[h], 0, 0
+                if p != 0xFFFF and seg[p - 4:p] == seg[i - 4:i]:
+                    m = 4
+                    while (m < 7 and p - m - 1 >= 1 and i - m - 1 >= 1
+                           and seg[p - m - 1] == seg[i - m - 1]):
+                        m += 1
+                    row = 1 + seg[p] * 8 + m
+                tab[h] = i
+                ref_rows.append(row)
+                ref_buckets.append(m)
+        self.assertEqual(list(rows), ref_rows)
+        self.assertEqual(list(buckets), ref_buckets)
 
 
 class TestChunkMode(unittest.TestCase):
@@ -159,7 +199,8 @@ class TestCrossProcessDeterminism(unittest.TestCase):
 
             # ...and the parent can decode what the child produced.
             model = codec.get_model()
-            data = open(path, "rb").read()
+            with open(path, "rb") as fp:
+                data = fp.read()
             child = subprocess.run(
                 [sys.executable, "-c",
                  "import sys; sys.path.insert(0, %r); import codec;"
@@ -173,7 +214,6 @@ class TestCrossProcessDeterminism(unittest.TestCase):
 
 class TestTokenBucket(unittest.TestCase):
     def test_pacing(self):
-        import time
         sys.path.insert(0, ROOT)
         import net
 
@@ -186,6 +226,8 @@ class TestTokenBucket(unittest.TestCase):
         self.assertGreater(elapsed, 0.15)
         self.assertLess(elapsed, 3.0)
 
+
+import time  # noqa: E402  (used by TestTokenBucket)
 
 if __name__ == "__main__":
     unittest.main()

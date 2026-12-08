@@ -1,3 +1,4 @@
+# runtime (the native backend is optional: build with `make native`)
 constriction==0.5.0
 zstandard>=0.22
 numpy>=1.26

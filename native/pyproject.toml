@@ -1,0 +1,12 @@
+[build-system]
+requires = ["maturin>=1.4,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "goodnet_native"
+version = "0.1.0"
+description = "Native integer-only neural byte codec (bit-identical to the Python backend)"
+requires-python = ">=3.10"
+
+[tool.maturin]
+module-name = "goodnet_native"

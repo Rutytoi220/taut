@@ -77,6 +77,7 @@ def cmd_send(args: argparse.Namespace) -> int:
         "goodput_mbps": round(info["mbps"], 3),
         "wire_mbps": round(info["wire_mbps"], 3),
         "verified": info["verified"],
+        "backend": info["backend"],
         "remote_path_sha256": info["sha256"],
         "mode_bytes": info["mode_bytes"],
     }, indent=2))
@@ -108,6 +109,7 @@ def cmd_selftest(args: argparse.Namespace) -> int:
     print(json.dumps({
         "chunks": len(frames), "raw_bytes": raw, "wire_bytes": wire,
         "ratio": round(raw / wire, 3) if wire else 1.0, "bit_exact": ok,
+        "backend": codec.backend_name(),
     }, indent=2))
     return 0 if ok else 1
 
@@ -121,16 +123,19 @@ def cmd_info(args: argparse.Namespace) -> int:
         "constriction": getattr(__import__("constriction"), "__file__", "?"),
         "neural_weights": codec.DEFAULT_WEIGHTS,
         "neural_available": model is not None,
+        "native_available": codec.native_available(),
+        "backend": codec.default_backend(),
     }
     if model is not None:
-        freqs, _ = codec.exp_lut()
+        freqs, _ = codec.exp_lut(model.exp_step_q20)
         info.update({
             "n2_table": int(model.n2), "n3_table": int(model.n3),
             "logit_units_per_nat": codec.LOGIT_UNITS_PER_NAT,
             "exp_lut_entries": int(freqs.size),
             "exp_step_q20": int(model.exp_step_q20),
-            "adaptive_count_lut_max": int(model.count_lut.max()),
-            "adaptive_counter_bits": int(model.count_lut.shape[0]).bit_length() - 1,
+            "adaptive_count_lut_max": model.count_lut_max,
+            "lz_match_feature": model.has_lz,
+            "lz_table_slots": codec.LZ_TABLE_SIZE,
         })
     print(json.dumps(info, indent=2))
     return 0
