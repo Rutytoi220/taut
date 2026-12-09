@@ -90,6 +90,7 @@ def bench_codec(name: str, data: bytes, chunk_size: int, compress, decompress) -
         "dec_mbps": raw / dec_s / 1e6 if dec_s else 0.0,
         "enc_s": enc_s, "dec_s": dec_s, "chunks": len(chunks),
         "ms_per_chunk": 1000 * enc_s / len(chunks),
+        "ns_per_byte": 1e9 * enc_s / raw if raw else 0.0,
         "ok": ok,
     }
 
@@ -115,6 +116,7 @@ def bench_hybrid(data: bytes, chunk_size: int) -> dict:
         "dec_mbps": len(data) / dec_s / 1e6 if dec_s else 0.0,
         "enc_s": enc_s, "dec_s": dec_s, "chunks": len(chunks),
         "ms_per_chunk": 1000 * enc_s / len(chunks), "ok": ok, "mix": mix,
+        "ns_per_byte": 1e9 * enc_s / len(data) if data else 0.0,
     }
 
 
@@ -168,15 +170,15 @@ def main() -> None:
     else:
         print("neural weights missing; run `python train.py` first\n")
 
-    hdr = (f"{'codec':<17} {'wire':>9} {'ratio':>7} {'enc MB/s':>9} {'dec MB/s':>9} "
-           f"{'wire@rate':>10} {'rx cpu':>8} {'wall':>8}  bound")
+    hdr = (f"{'codec':<17} {'wire':>9} {'ratio':>7} {'enc MB/s':>9} {'enc ns/B':>8} "
+           f"{'dec MB/s':>9} {'wire@rate':>10} {'rx cpu':>8} {'wall':>8}  bound")
     print(hdr)
     print("-" * len(hdr))
     for row in rows:
         pr = project(row, args.rate_mbps, args.workers, args.encode_workers,
                      args.receiver_slowdown)
         print(f"{row['name']:<17} {row['wire_bytes']:>9} {row['ratio']:>7.2f}x "
-              f"{row['enc_mbps']:>9.2f} {row['dec_mbps']:>9.2f} "
+              f"{row['enc_mbps']:>9.2f} {row['ns_per_byte']:>8.0f} {row['dec_mbps']:>9.2f} "
               f"{pr['net_s']:>9.2f}s {pr['rx_s']:>7.2f}s {pr['wall_s']:>7.2f}s  "
               f"{pr['bound']}{'' if row['ok'] else '  (ROUNDTRIP FAILED)'}")
 
@@ -192,10 +194,12 @@ def main() -> None:
 
         # Single-core vs 4-worker throughput for the neural path.
         neural = next(r for r in rows if r["name"].startswith("neural"))
-        print(f"neural single core: {neural['enc_mbps']:.2f} MB/s encode, "
-              f"{neural['dec_mbps']:.2f} MB/s decode; "
-              f"4 workers (ideal): {4 * neural['dec_mbps']:.2f} MB/s decode "
-              f"= {4 * neural['dec_mbps'] * 8:.1f} Mbps")
+        print(f"neural 1 core : {neural['enc_mbps']:.2f} MB/s encode  "
+              f"{neural['dec_mbps']:.2f} MB/s decode  "
+              f"({neural['ns_per_byte']:.0f} ns/byte)")
+        print(f"neural 4 worker (ideal): {4 * neural['enc_mbps']:.2f} MB/s encode  "
+              f"{4 * neural['dec_mbps']:.2f} MB/s decode "
+              f"= {4 * neural['dec_mbps'] * 8:.0f} Mbps")
 
     # ------------------------------------------------------------------ backends --
     if codec.native_available() and codec.neural_available():
@@ -223,6 +227,38 @@ def main() -> None:
         print(f"  {'native':<8} {rs_enc:>9.3f} {rs_dec:>9.3f}   "
               f"{rs_enc / py_enc:.1f}x enc / {rs_dec / py_dec:.1f}x dec")
         print(f"  payloads byte-identical: {identical}")
+        print_model_footprint()
+
+
+def worker_rss(backend: str) -> tuple:
+    """Peak and steady RSS of a fresh worker process using `backend`."""
+    script = (
+        "import sys, resource; sys.path.insert(0, %r);"
+        "import codec;"
+        "m = codec.NeuralByteModel(backend=%r);"
+        "d = (bytes(range(256)) * 64)[:16384];"
+        "p = m.encode(d);"
+        "assert m.decode(p, len(d)) == d;"
+        "peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024;"
+        "vm = [int(l.split()[1]) for l in open('/proc/self/status')"
+        "      if l.startswith('VmRSS')][0] / 1024;"
+        "print(round(peak, 1), round(vm, 1))"
+    ) % (os.path.dirname(os.path.abspath(__file__)), backend)
+    out = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+    if out.returncode != 0:
+        return (float("nan"), float("nan"))
+    peak, vm = out.stdout.split()
+    return (float(peak), float(vm))
+
+
+def print_model_footprint() -> None:
+    size = os.path.getsize(codec.DEFAULT_WEIGHTS) / 1e6
+    print(f"\nmodel footprint: weights/neural_ctx.npz = {size:.2f} MB")
+    for backend in ("native", "python"):
+        peak, vm = worker_rss(backend)
+        if peak != peak:      # NaN -> backend unavailable
+            continue
+        print(f"  {backend:<7} worker RSS: {vm:5.1f} MB steady, {peak:5.1f} MB peak")
 
 
 if __name__ == "__main__":

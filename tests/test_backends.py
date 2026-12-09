@@ -81,6 +81,41 @@ class TestBackendsBitExact(unittest.TestCase):
 
 
 @unittest.skipUnless(HAVE_BOTH, "needs weights + goodnet_native")
+class TestSimdPaths(unittest.TestCase):
+    """AVX2 and the scalar fallback must emit identical bytes (integer ops, so the
+    vector width must not matter)."""
+
+    def test_avx2_and_scalar_agree(self):
+        payload = payloads()["logs"] + payloads()["code"]
+
+        def encode_with(simd: str) -> bytes:
+            env = dict(os.environ, GOODNET_BACKEND="native", GOODNET_SIMD=simd)
+            script = (
+                "import sys, hashlib; sys.path.insert(0, %r);"
+                "import codec;"
+                "m = codec.NeuralByteModel(backend='native');"
+                "print(m._native.simd, end=' ');"
+                "print(hashlib.sha256(m.encode(open(%r,'rb').read()[:16384])).hexdigest())"
+            )
+            path = os.path.join(ROOT, ".tmp_simd_payload")
+            with open(path, "wb") as fp:
+                fp.write(payload[:16384])
+            try:
+                res = subprocess.run([sys.executable, "-c", script % (ROOT, path)],
+                                     cwd=ROOT, env=env, capture_output=True, text=True,
+                                     check=True)
+            finally:
+                os.unlink(path)
+            return res.stdout.strip().encode()
+
+        avx2 = encode_with("on")
+        scalar = encode_with("off")
+        self.assertTrue(avx2.startswith(b"avx2"), avx2)
+        self.assertTrue(scalar.startswith(b"scalar"), scalar)
+        self.assertEqual(avx2.split()[1], scalar.split()[1], "SIMD paths diverged")
+
+
+@unittest.skipUnless(HAVE_BOTH, "needs weights + goodnet_native")
 class TestBackendSelection(unittest.TestCase):
     def test_env_var_switch_roundtrips(self):
         data = payloads()["logs"]

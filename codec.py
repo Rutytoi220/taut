@@ -143,6 +143,52 @@ def lz_hash(b0: int, b1: int, b2: int, b3: int) -> int:
 
 
 # --------------------------------------------------------------------------------------
+# Word/identifier context and integer frequency normalisation
+# --------------------------------------------------------------------------------------
+FNV_OFFSET = 0x811C9DC5
+FNV_PRIME = 0x01000193
+_FREQ_TARGET = 1 << 16
+
+
+def fnv_fold(h: int, b: int) -> int:
+    """FNV-1a update for the current [A-Za-z0-9_] token; resets on a delimiter."""
+    if b == 95 or 48 <= b <= 57 or 65 <= b <= 90 or 97 <= b <= 122:
+        return ((h ^ b) * FNV_PRIME) & 0xFFFFFFFF
+    return FNV_OFFSET
+
+
+def normalize_freqs(freqs: np.ndarray) -> np.ndarray:
+    """Integer-normalise raw LUT frequencies so they sum to exactly 2**16.
+
+    Cheap deterministic scaling by a 32-bit reciprocal plus a residual fixup on the
+    most likely symbol; no floating point, identical in Rust.  Summing to exactly
+    2**16 is what makes `constriction`'s float quantisation exact (and therefore
+    reproducible by an integer CDF).
+    """
+    total = int(freqs.sum())
+    m = (1 << 32) // total
+    fn = (freqs.astype(np.int64) * m) >> 16
+    np.maximum(fn, 1, out=fn)
+    resid = _FREQ_TARGET - int(fn.sum())
+    top = int(np.argmax(fn))
+    if resid >= 0:
+        fn[top] += resid
+    else:
+        # Rare: clamping small symbols to 1 overshot the target. Take the excess
+        # back from symbols that have room, in index order (deterministic, identical
+        # in the Rust backend).
+        need = -resid
+        for j in range(len(fn)):
+            take = min(need, int(fn[j]) - 1)
+            if take:
+                fn[j] -= take
+                need -= take
+                if need == 0:
+                    break
+    return fn
+
+
+# --------------------------------------------------------------------------------------
 # Native backend loading
 # --------------------------------------------------------------------------------------
 def _load_native():
@@ -190,6 +236,10 @@ class NeuralByteModel:
             self.t1 = np.ascontiguousarray(w["t1"], dtype=np.int8)    # (256, 256)
             self.t2 = np.ascontiguousarray(w["t2"], dtype=np.int8)    # (n2, 256)
             self.t3 = np.ascontiguousarray(w["t3"], dtype=np.int8)    # (n3, 256)
+            self.t4 = (np.ascontiguousarray(w["t4"], dtype=np.int8)
+                       if "t4" in w else None)                        # (n4, 256)
+            self.t_word = (np.ascontiguousarray(w["t_word"], dtype=np.int8)
+                           if "t_word" in w else None)                # (nw, 256)
             self.t_lz = (np.ascontiguousarray(w["t_lz"], dtype=np.int8)
                          if "t_lz" in w else None)                    # (LZ_ROWS, 256)
             self.t_len = (np.ascontiguousarray(w["t_len"], dtype=np.int8)
@@ -202,11 +252,17 @@ class NeuralByteModel:
             self.weights_path = weights_path
         self.n2 = self.t2.shape[0]
         self.n3 = self.t3.shape[0]
+        self.n4 = 0 if self.t4 is None else self.t4.shape[0]
+        self.n_word = 0 if self.t_word is None else self.t_word.shape[0]
         self.n2_mask = self.n2 - 1
         self.n3_mask = self.n3 - 1
+        self.n4_mask = self.n4 - 1
+        self.n_word_mask = self.n_word - 1
         # Powers of two are required for the mask-based hashing.
         assert self.n2 & self.n2_mask == 0 and self.n3 & self.n3_mask == 0
-        _, self.prob_lut = exp_lut(self.exp_step_q20)
+        assert self.n4 == 0 or self.n4 & self.n4_mask == 0
+        assert self.n_word == 0 or self.n_word & self.n_word_mask == 0
+        self.prob_freqs, _ = exp_lut(self.exp_step_q20)
         self.max_delta = np.int16(EXP_LUT_LEN - 1)
         self.count_max = self.count_lut.shape[0] - 1
         self.count_limit = 8192  # bound per-chunk adaptive state
@@ -223,14 +279,17 @@ class NeuralByteModel:
             if mod is None:
                 self.backend = "python"
             else:
+                empty = b""
                 self._native = mod.Model(
                     self.t0.tobytes(), self.t1.tobytes(), self.t2.tobytes(),
                     self.t3.tobytes(),
-                    b"" if self.t_lz is None else self.t_lz.tobytes(),
-                    b"" if self.t_len is None else self.t_len.tobytes(),
+                    empty if self.t4 is None else self.t4.tobytes(),
+                    empty if self.t_word is None else self.t_word.tobytes(),
+                    empty if self.t_lz is None else self.t_lz.tobytes(),
+                    empty if self.t_len is None else self.t_len.tobytes(),
                     self.count_lut.tobytes(), int(self.exp_step_q20),
-                    int(self.n2), int(self.n3), str(self.count_dtype),
-                    int(self.count_limit),
+                    int(self.n2), int(self.n3), int(self.n4), int(self.n_word),
+                    str(self.count_dtype), int(self.count_limit),
                 )
                 # The Rust model owns its own copy of the tables; drop the numpy
                 # duplicates so a decoder worker stays lean (~6 MB saved).
@@ -238,8 +297,8 @@ class NeuralByteModel:
 
     def _release_tables(self) -> None:
         self.t0 = self.t1 = self.t2 = self.t3 = None
-        self.t_lz = self.t_len = self.count_lut = None
-        self.prob_lut = None
+        self.t4 = self.t_word = self.t_lz = self.t_len = self.count_lut = None
+        self.prob_freqs = None
 
     # -- context hashing (identical on both sides) --------------------------------------
     def _h2(self, b1: int, b2: int) -> int:
@@ -260,6 +319,17 @@ class NeuralByteModel:
         return self.decode_python(payload, n)
 
     # -- pure-Python reference backend --------------------------------------------------
+    def _probs(self, logits: np.ndarray) -> np.ndarray:
+        """Integer logits -> exactly-normalised float64 probabilities.
+
+        The normalisation is pure integer (sum == 2**16), which makes
+        `constriction`'s float quantisation exact -- and therefore identical to the
+        integer CDF computed by the Rust backend.
+        """
+        idx = np.subtract(np.int16(logits.max()), logits)
+        np.minimum(idx, self.max_delta, out=idx)
+        return normalize_freqs(self.prob_freqs[idx]).astype(np.float64) / float(_FREQ_ONE)
+
     def encode_python(self, data: bytes) -> bytes:
         """Compress one independent chunk (lossless, deterministic)."""
         if self.t1 is None:
@@ -267,18 +337,20 @@ class NeuralByteModel:
         n = len(data)
         if n == 0:
             return b""
-        t1, t2, t3 = self.t1, self.t2, self.t3
+        t1, t2, t3, t4, t_word = self.t1, self.t2, self.t3, self.t4, self.t_word
         t0, t_lz, t_len = self.t0, self.t_lz, self.t_len
-        prob_lut, max_delta = self.prob_lut, self.max_delta
         clut = self.count_lut
         count_max = self.count_max
         counts = np.zeros((self.n2, 256), dtype=np.uint16)
         n2_mask, n3_mask = self.n2_mask, self.n3_mask
+        n4_mask, nw_mask = self.n4_mask, self.n_word_mask
+        has4, hasw = t4 is not None, t_word is not None
         enc = RangeEncoder()
         view = memoryview(data)
         lz_tab = [LZ_EMPTY] * LZ_TABLE_SIZE
         has_lz = t_lz is not None
-        b1 = b2 = b3 = 0
+        word_hash = FNV_OFFSET
+        b1 = b2 = b3 = b4 = 0
         for i in range(n):
             y = view[i]
             h2 = ((b1 * _H2_MUL1) ^ (b2 * _H2_MUL2)) & n2_mask
@@ -286,6 +358,12 @@ class NeuralByteModel:
             l = t0 + t1[b1]
             l += t2[h2]
             l += t3[h3]
+            if has4 and i >= 4:
+                h4 = ((b1 * 0x9E3779B1) ^ (b2 * 0x85EBCA6B)
+                      ^ (b3 * 0xC2B2AE35) ^ (b4 * 0x27D4EB2F)) & n4_mask
+                l += t4[h4]
+            if hasw:
+                l += t_word[word_hash & nw_mask]
             if has_lz and i >= LZ_MIN_LEN:
                 h = ((view[i - 4] * 0xC2B2AE35) ^ (view[i - 3] * 0x27D4EB2F)
                      ^ (view[i - 2] * 0x165667B1) ^ (view[i - 1] * 0x9E3779B1)) & 4095
@@ -304,11 +382,11 @@ class NeuralByteModel:
                     lz_tab[h] = i
             row = counts[h2]
             l += clut[row]
-            idx = np.subtract(np.int16(l.max()), l)
-            np.minimum(idx, max_delta, out=idx)
-            enc.encode(y, Categorical(prob_lut[idx], perfect=False))
+            enc.encode(y, Categorical(self._probs(l), perfect=False))
             if row[y] < count_max:
                 row[y] += 1
+            word_hash = fnv_fold(word_hash, y)
+            b4 = b3
             b3 = b2
             b2 = b1
             b1 = y
@@ -322,23 +400,31 @@ class NeuralByteModel:
             return b""
         comp = np.frombuffer(payload, dtype=np.uint32)
         dec = RangeDecoder(comp)
-        t1, t2, t3 = self.t1, self.t2, self.t3
+        t1, t2, t3, t4, t_word = self.t1, self.t2, self.t3, self.t4, self.t_word
         t0, t_lz, t_len = self.t0, self.t_lz, self.t_len
-        prob_lut, max_delta = self.prob_lut, self.max_delta
         clut = self.count_lut
         count_max = self.count_max
         counts = np.zeros((self.n2, 256), dtype=np.uint16)
         n2_mask, n3_mask = self.n2_mask, self.n3_mask
+        n4_mask, nw_mask = self.n4_mask, self.n_word_mask
+        has4, hasw = t4 is not None, t_word is not None
         view = memoryview(bytearray(n))
         lz_tab = [LZ_EMPTY] * LZ_TABLE_SIZE
         has_lz = t_lz is not None
-        b1 = b2 = b3 = 0
+        word_hash = FNV_OFFSET
+        b1 = b2 = b3 = b4 = 0
         for i in range(n):
             h2 = ((b1 * _H2_MUL1) ^ (b2 * _H2_MUL2)) & n2_mask
             h3 = ((b1 * 0xC2B2AE35) ^ (b2 * 0x27D4EB2F) ^ (b3 * 0x165667B1)) & n3_mask
             l = t0 + t1[b1]
             l += t2[h2]
             l += t3[h3]
+            if has4 and i >= 4:
+                h4 = ((b1 * 0x9E3779B1) ^ (b2 * 0x85EBCA6B)
+                      ^ (b3 * 0xC2B2AE35) ^ (b4 * 0x27D4EB2F)) & n4_mask
+                l += t4[h4]
+            if hasw:
+                l += t_word[word_hash & nw_mask]
             if has_lz and i >= LZ_MIN_LEN:
                 h = ((view[i - 4] * 0xC2B2AE35) ^ (view[i - 3] * 0x27D4EB2F)
                      ^ (view[i - 2] * 0x165667B1) ^ (view[i - 1] * 0x9E3779B1)) & 4095
@@ -357,12 +443,12 @@ class NeuralByteModel:
                     lz_tab[h] = i
             row = counts[h2]
             l += clut[row]
-            idx = np.subtract(np.int16(l.max()), l)
-            np.minimum(idx, max_delta, out=idx)
-            y = dec.decode(Categorical(prob_lut[idx], perfect=False))
+            y = dec.decode(Categorical(self._probs(l), perfect=False))
             view[i] = y
             if row[y] < count_max:
                 row[y] += 1
+            word_hash = fnv_fold(word_hash, y)
+            b4 = b3
             b3 = b2
             b2 = b1
             b1 = y
@@ -372,6 +458,28 @@ class NeuralByteModel:
 # --------------------------------------------------------------------------------------
 # Model singleton (per process; used by receiver workers and by the sender)
 # --------------------------------------------------------------------------------------
+_WEIGHTS_DIGEST: Optional[bytes] = None
+
+
+def weights_digest8() -> bytes:
+    """First 8 bytes of SHA-256(weights/neural_ctx.npz), for the handshake.
+
+    Sender and receiver compare this before any chunk moves, so a weights mismatch
+    fails fast with an actionable message instead of corrupting a stream.
+    """
+    global _WEIGHTS_DIGEST
+    if _WEIGHTS_DIGEST is None:
+        h = hashlib.sha256()
+        try:
+            with open(DEFAULT_WEIGHTS, "rb") as fp:
+                for block in iter(lambda: fp.read(1 << 20), b""):
+                    h.update(block)
+            _WEIGHTS_DIGEST = h.digest()[:8]
+        except OSError:
+            _WEIGHTS_DIGEST = b"\x00" * 8
+    return _WEIGHTS_DIGEST
+
+
 _MODEL: Optional[NeuralByteModel] = None
 _MODEL_DISABLED = False
 

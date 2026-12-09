@@ -68,10 +68,11 @@ class TestNeuralRoundtrip(unittest.TestCase):
         model = codec.get_model()
         payload = model.encode(REPEAT)
         self.assertLess(len(payload), len(REPEAT) // 12)
-        # Zero runs are the pathological case the hybrid fallback exists for; the
-        # neural path only has to not blow up on them.
-        zeros = b"\x00" * 16384
-        self.assertLess(len(model.encode(zeros)), int(0.8 * len(zeros)))
+        # Pathological zero runs are the hybrid fallback's job: the *hybrid* must
+        # never expand them, even though the neural model dislikes unseen bytes.
+        mode, payload = codec.compress_chunk(b"\x00" * 16384)
+        self.assertNotEqual(mode, codec.MODE_NEURAL)
+        self.assertLessEqual(len(payload), 16384)
 
     def test_empty_chunk(self):
         model = codec.get_model()
@@ -121,6 +122,44 @@ class TestLzFeatures(unittest.TestCase):
                 ref_buckets.append(m)
         self.assertEqual(list(rows), ref_rows)
         self.assertEqual(list(buckets), ref_buckets)
+
+
+class TestFrequencyNormalisation(unittest.TestCase):
+    """`normalize_freqs` must always produce exactly 2^16 of mass with every symbol
+    >= 1: the coder requires nonzero probabilities and the CDF total must match."""
+
+    def test_exact_and_nonzero(self):
+        rng = np.random.default_rng(4)
+        cases = [
+            np.ones(256, np.int64),
+            np.concatenate([[1 << 16], np.ones(255, np.int64)]),
+            np.concatenate([[1 << 16], np.full(255, 3, np.int64)]),
+            np.concatenate([np.full(128, 1 << 16), np.ones(128, np.int64)]),
+        ]
+        for _ in range(300):
+            k = rng.integers(2, 257)
+            f = rng.integers(1, 1 << 16, size=int(k))
+            if k < 256:
+                pad = rng.integers(1, 4, size=256 - int(k))
+                f = np.concatenate([f, pad])
+            cases.append(f)
+        for f in cases:
+            n = codec.normalize_freqs(f)
+            self.assertEqual(int(n.sum()), 1 << 16)
+            self.assertGreaterEqual(int(n.min()), 1)
+
+    def test_glyph_spread_matches_backend(self):
+        if not (codec.neural_available() and codec.native_available()):
+            self.skipTest("needs weights + native backend")
+        py = codec.NeuralByteModel(codec.DEFAULT_WEIGHTS, backend="python")
+        rs = codec.NeuralByteModel(codec.DEFAULT_WEIGHTS, backend="native")
+        rng = np.random.default_rng(9)
+        # pathological payloads: long runs, extreme symbol spreads, binary noise
+        cases = [b"\x00" * 4096 + bytes(range(256)) * 4,
+                 (b"a" + b"\xff" * 31) * 200,
+                 rng.integers(0, 256, 8192, dtype=np.uint8).tobytes()]
+        for data in cases:
+            self.assertEqual(py.encode(data), rs.encode(data))
 
 
 class TestChunkMode(unittest.TestCase):

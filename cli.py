@@ -37,8 +37,11 @@ def cmd_serve(args: argparse.Namespace) -> int:
 def cmd_send(args: argparse.Namespace) -> int:
     import net
 
-    if not os.path.isfile(args.file):
+    if args.file and not os.path.isfile(args.file):
         print(f"send: not a file: {args.file}", file=sys.stderr)
+        return 2
+    if args.dir and not os.path.isdir(args.dir):
+        print(f"send: not a directory: {args.dir}", file=sys.stderr)
         return 2
 
     modes = _modes(args.force_mode)
@@ -47,21 +50,26 @@ def cmd_send(args: argparse.Namespace) -> int:
               file=sys.stderr)
         modes = tuple(m for m in modes if m != codec.MODE_NEURAL) or (codec.MODE_RAW,)
 
-    encode_workers = args.encode_workers
+    encode_workers = args.workers
     if encode_workers is None:
-        encode_workers = 1 if args.force_mode in ("zstd", "raw") else min(8, os.cpu_count() or 1)
+        encode_workers = 1 if args.force_mode in ("zstd", "raw") else (os.cpu_count() or 1)
 
+    common = dict(
+        chunk_size=args.chunk_size,
+        rate_limit_mbps=args.rate_limit_mbps,
+        window=args.window,
+        encode_workers=encode_workers,
+        allowed_modes=modes,
+        zstd_level=args.zstd_level,
+        progress=not args.quiet,
+    )
     try:
-        info = net.send_file(
-            args.host, args.port, args.file,
-            chunk_size=args.chunk_size,
-            rate_limit_mbps=args.rate_limit_mbps,
-            window=args.window,
-            encode_workers=encode_workers,
-            allowed_modes=modes,
-            zstd_level=args.zstd_level,
-            progress=not args.quiet,
-        )
+        if args.dir:
+            info = net.send_dir(args.host, args.port, args.dir, **common)
+        elif args.stdin:
+            info = net.send_stdin(args.host, args.port, args.name, **common)
+        else:
+            info = net.send_file(args.host, args.port, args.file, **common)
     except (ConnectionError, OSError, ValueError, net.ProtocolError) as exc:
         print(f"send: failed: {exc}", file=sys.stderr)
         return 1
@@ -69,6 +77,8 @@ def cmd_send(args: argparse.Namespace) -> int:
     ratio = info["raw_bytes"] / info["wire_bytes"] if info["wire_bytes"] else 1.0
     print(json.dumps({
         "file": info["filename"],
+        "kind": info.get("kind", "file"),
+        "extracted": info.get("extracted"),
         "raw_bytes": info["raw_bytes"],
         "wire_bytes": info["wire_bytes"],
         "ratio": round(ratio, 3),
@@ -154,16 +164,23 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--once", action="store_true", help="accept a single transfer then exit")
     s.set_defaults(func=cmd_serve)
 
-    t = sub.add_parser("send", help="send a file")
+    t = sub.add_parser("send", help="send a file, a directory (as a tar stream) or stdin")
     t.add_argument("--host", required=True)
     t.add_argument("--port", type=int, default=9000)
-    t.add_argument("--file", required=True)
+    src = t.add_mutually_exclusive_group(required=True)
+    src.add_argument("--file", help="regular file")
+    src.add_argument("--dir", help="directory; streamed as a tar archive on the fly")
+    src.add_argument("--stdin", action="store_true",
+                     help="read from stdin (requires --name)")
+    t.add_argument("--name", default=None,
+                   help="remote filename for --stdin (e.g. --name logs.tar)")
     t.add_argument("--rate-limit-mbps", type=float, default=None,
                    help="token-bucket cap on wire bytes (e.g. 10)")
     t.add_argument("--chunk-size", type=int, default=codec.DEFAULT_CHUNK_SIZE)
     t.add_argument("--window", type=int, default=16,
                    help="max unacknowledged chunks in flight")
-    t.add_argument("--encode-workers", type=int, default=None)
+    t.add_argument("--workers", type=int, default=None,
+                   help="sender encode worker processes (default: CPU count)")
     t.add_argument("--force-mode", choices=("auto", "neural", "zstd", "raw"), default="auto")
     t.add_argument("--zstd-level", type=int, default=codec.ZSTD_LEVEL_FALLBACK)
     t.add_argument("--quiet", action="store_true")
@@ -183,6 +200,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
+    if getattr(args, "stdin", False) and not args.name:
+        print("send: --stdin requires --name <filename>", file=sys.stderr)
+        return 2
     return args.func(args)
 
 

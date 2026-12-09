@@ -6,11 +6,16 @@ coder **or** by `zstd -19` (or sent raw), whichever is smallest, and shipped ove
 framed TCP protocol with clean backpressure and a multi-process decoder on the
 receiving box.
 
-The predictor is a PAQ-style model: multi-order byte contexts **plus an in-chunk LZ
-match feature**, so repetitive logs collapse to a fraction of a bit per byte.  The
-per-symbol inner loop has two interchangeable implementations -- a pure-Python
-reference and a Rust extension (`goodnet_native`) that is **byte-for-byte identical**
-and ~14x faster.
+The predictor is a PAQ-style model: multi-order byte contexts (orders 1-4), a
+**word/identifier context**, and an **in-chunk LZ match feature**, so repetitive logs
+collapse to a fraction of a bit per byte.  The per-symbol inner loop has two
+interchangeable implementations -- a pure-Python reference and a Rust extension
+(`goodnet_native`, with explicit **AVX2** kernels) that is **byte-for-byte identical**
+and several times faster.  The Rust path is completely float-free: it builds
+`constriction`'s **integer CDF** directly.
+
+Both ends validate a **weights digest** in the handshake and fail fast on mismatch,
+and the sender can stream a **directory (tar) or stdin** without touching the disk.
 
 Tested target topology:
 
@@ -33,12 +38,23 @@ python cli.py serve --bind 0.0.0.0 --port 9000 --out-dir ./received --workers 4
 # sender
 python cli.py send --host 100.100.33.5 --port 9000 --file ./big.log --rate-limit-mbps 10
 
+# a whole directory: streamed as an uncompressed tar, no temp archive
+python cli.py send --host 100.100.33.5 --port 9000 --dir ./dataset
+
+# a pipe (size known only at EOF; the receiver verifies the whole-stream SHA-256)
+tar -cf - ./dataset | python cli.py send --host 100.100.33.5 --port 9000 \
+    --stdin --name dataset.tar
+
 # local checks
 python cli.py info
 python cli.py selftest --file ./big.log --force-mode neural
-python -m unittest discover -s tests -v      # bit-exactness + loopback transfer
+python -m unittest discover -s tests -v      # bit-exactness + loopback + streaming
 python bench.py --payload logs --size 1000000
 ```
+
+`sender --workers` defaults to the CPU count (chunks are compressed in parallel
+processes with a bounded in-flight window); the receiver's `--workers` defaults to 4
+for the 2C/4T box.
 
 Build the native backend (Rust, ~40 s):
 
@@ -80,8 +96,16 @@ and a softmax over 256 symbols) augmented with a PAQ-style match model:
 
 ```
 logits = E0 + E1[b(i-1)] + E2[h2(b(i-1),b(i-2))] + E3[h3(b(i-1..i-3))]
+         + E4[h4(b(i-1..i-4))] + Ew[fnv1a(current word prefix)]
          + Liz[1 + follower*8 + match_len] + Llen[match_len]
 ```
+
+* `E4` (8192 buckets) is a hashed order-4 context: more specific than order-3 and
+  cheap (one table lookup), disabled for the first four bytes of a chunk.
+* `Ew` (8192 buckets) hashes the **prefix of the current identifier** with FNV-1a,
+  resetting on every delimiter.  Source code, JSON keys and English words all
+  benefit: by the time you are inside `_handle_req`, the prefix has already pinned
+  down a handful of candidates.
 
 The LZ feature works strictly inside the current 16 KiB chunk, so chunks stay
 independent and parallelisable:
@@ -99,9 +123,9 @@ independent and parallelisable:
 Every step is integer/byte comparison only.  This is what turns a repeated log line
 from ~1.9 bits/byte (zstd -19) into ~0.02 bits/byte.
 
-* `E1`: 256 x 256 int8, `E2`: 4096 x 256 int8, `E3`: 16384 x 256 int8,
-  `Liz`: 2049 x 256 int8, `Llen`: 8 x 256 int8, `E0`: 256 int16 bias.
-  Total ~5.9 MB in RAM, ~2.9 MB on disk.
+* `E1`: 256x256, `E2`: 4096x256, `E3`: 16384x256, `E4`: 8192x256, `Ew`: 8192x256
+  int8, `Liz`: 2049x256, `Llen`: 8x256 int8, `E0`: 256 int16 bias.
+  Total ~10.3 MB of tables in RAM, ~3 MB on disk (npz).
 * Trained with Adagrad / cross-entropy on Python stdlib source + `/usr/share/doc`
   prose (10 MB), 10 epochs, ~10 min on the i5-12500H (`python train.py`).
 * Held-out, 16 KiB blocks: see "Measured performance" below
@@ -128,17 +152,31 @@ per-chunk loop in Rust:
 
 | | python backend | native backend |
 |---|---|---|
-| arithmetic | numpy int8/int16 ops per symbol | scalar `i16` with `wrapping_*` |
-| probability LUT | numpy gather | `[f64; 256]` on the stack |
+| arithmetic | numpy int8/int16 ops per symbol | `i16` with `wrapping_*`, **AVX2** kernels |
+| probability LUT | numpy gather | 16-wide int8->int16 AVX2 accumulate + `vpgatherdd` |
+| normalisation | numpy integer ops | integer reciprocal + residual fixup |
+| entropy model | `constriction` float ctor (exact) | **integer CDF**, zero float |
 | entropy coder | `constriction` Python binding | `constriction` Rust crate |
-| throughput | ~0.10 MB/s/core | **~1.4 MB/s/core** |
+| throughput | ~0.09 MB/s/core | **~2 MB/s/core** |
 
-Both consume the same integer tables and hand `constriction` bit-identical
-probability vectors, so the payloads are byte-for-byte equal.  That is not just an
-assumption: the Python binding and the Rust crate wrap the same coder core, and
-`tests/test_backends.py` asserts equality over code, prose, random bytes,
-repetitive logs, zeros, tiny and empty inputs -- plus cross-decoding (each backend
-decodes the other's stream) and an env-var subprocess check.
+The crux is the model: `constriction`'s Python binding only accepts floating-point
+probabilities, while the Rust path must stay integer.  Both agree exactly because
+`codec.py` normalises the frequency vector so it sums to **exactly 2^16**, which
+makes constriction's float quantisation *exact* and equal to this integer expression:
+
+```
+cdf[i] = (P_i << 8) - ((P_i + 255) >> 8) + i        (P_i = prefix sum, total 2^24)
+```
+
+The Rust backend computes those deltas with integer arithmetic and hands them to
+`from_nonzero_fixed_point_probabilities`.  The SIMD kernels (eight int8 rows
+accumulated 16 lanes at a time, then a vectorised LUT gather) are selected with
+`is_x86_feature_detected!("avx2")`; `GOODNET_SIMD=off` forces the scalar path, and
+`tests/test_backends.py` asserts that AVX2 and scalar emit identical bytes.
+
+`tests/test_backends.py` also asserts Python/native equality over code, prose,
+random bytes, repetitive logs, zeros, tiny and empty inputs, cross-decoding in both
+directions, and an env-var subprocess check.
 
 ## Why the probabilities must be *bit-identical*
 
@@ -178,6 +216,37 @@ after decoding and aborts the transfer on mismatch, and the whole file is verifi
 at the end with a streamed SHA-256 digest.
 
 ---
+
+## Connection handshake
+
+Every connection starts with a fixed 16-byte header before any JSON:
+
+```
+[magic 'GNH1'][proto_version u16][flags u16][weights_sha256[:8]]
+```
+
+`flags` bit 0 advertises that the sender uses neural chunks.  The receiver compares
+the 8-byte digest with its own `weights/neural_ctx.npz` and aborts immediately with
+
+```
+weights mismatch: sender 3f9a... vs receiver e0ec... -- sync weights/neural_ctx.npz
+```
+
+instead of streaming hundreds of megabytes that could never decode.  A receiver
+with no weights at all gets an equally explicit message.  `cli serve` prints its
+digest at startup, and `cli info` shows it too.
+
+## Streaming sources
+
+`--dir <folder>` runs `tarfile` in streaming mode (`w|`) into a bounded queue that
+feeds the chunk encoder directly: no temporary archive, constant memory, natural
+backpressure (the tar producer blocks when the encoder falls behind).  The receiver
+extracts with `tarfile.extractall(..., filter="data")`, so unsafe member paths are
+refused, and reports the extracted directory.
+
+`--stdin --name <file>` streams any pipe the same way.  Both stream with **unknown
+length**: the receiver skips the size check, still verifies the chunk SHAs and the
+whole-stream SHA-256, and only then renames/extracts the result.
 
 ## Chunk format
 

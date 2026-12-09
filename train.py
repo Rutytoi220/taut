@@ -28,6 +28,8 @@ import numpy as np
 N1 = 256           # order-1 table rows (all byte values)
 N2 = 4096          # order-2 hashed buckets
 N3 = 16384         # order-3 hashed buckets
+N4 = 8192          # order-4 hashed buckets
+NW = 8192          # word / identifier prefix buckets
 SCALE = 16         # logit units per nat for the int8 weights
 COUNT_MAX = 65535  # int16 counters: enough dynamic range to reach ~16 nats
 COUNT_DTYPE = "uint16"
@@ -41,6 +43,10 @@ LZ_EMPTY = 0xFFFF
 LZ_MIN_LEN = 4
 LZ_MAX_LEN = 7
 LZ_ROWS = 1 + 256 * 8   # row 0 == "no match" (always zero, never trained)
+
+# word context (FNV-1a over the current [A-Za-z0-9_] token)
+FNV_OFFSET = 0x811C9DC5
+FNV_PRIME = 0x01000193
 
 
 # ---------------------------------------------------------------- corpus --------
@@ -148,6 +154,37 @@ def make_hashes(a, b, c, n2: int, n3: int):
     return h2.astype(np.int32), h3.astype(np.int32)
 
 
+def word_buckets(data: bytes, n_word: int = NW) -> np.ndarray:
+    """Word/identifier prefix bucket per position (aligned with ``data[3:]``)."""
+    out = np.zeros(len(data), np.int32)
+    h = FNV_OFFSET
+    mask = n_word - 1
+    for i, b in enumerate(data):
+        out[i] = h & mask
+        h = ((h ^ b) * FNV_PRIME) & 0xFFFFFFFF if (
+            b == 95 or 48 <= b <= 57 or 65 <= b <= 90 or 97 <= b <= 122
+        ) else FNV_OFFSET
+    return out[3:]
+
+
+def order4_buckets(data: bytes, n4: int = N4) -> np.ndarray:
+    """Order-4 hashed context per position (aligned with ``data[3:]``).
+
+    Row 0 is the "no context" row used for positions < 4 and is kept at zero.
+    """
+    raw = np.frombuffer(data, np.uint8)
+    b1 = raw[2:-1].astype(np.int64)
+    b2 = raw[1:-2].astype(np.int64)
+    b3 = raw[0:-3].astype(np.int64)
+    b4 = np.zeros(len(b1), np.int64)
+    if len(b1) > 1:
+        b4[1:] = raw[0:-4][:len(b1) - 1]
+    h = ((b1 * 0x9E3779B1) ^ (b2 * 0x85EBCA6B)
+         ^ (b3 * 0xC2B2AE35) ^ (b4 * 0x27D4EB2F)) & (n4 - 1)
+    h[0] = 0
+    return h.astype(np.int32)
+
+
 def precompute_lz(data: bytes, chunk_size: int = 16384):
     """Per-position LZ match features, exactly as `codec` computes them.
 
@@ -216,16 +253,19 @@ def adagrad_step(table, acc, ids, grads, lr, eps=ADAGRAD_EPS):
 
 
 def train(data: bytes, lz_row: np.ndarray, lz_len: np.ndarray,
+          h4_all: np.ndarray, w_all: np.ndarray,
           epochs: int, batch: int, lr: float, seed: int = 1):
     rng = np.random.default_rng(seed)
     t0 = np.zeros(256, np.float32)
     t1 = (rng.standard_normal((N1, 256)) * 0.05).astype(np.float32)
     t2 = (rng.standard_normal((N2, 256)) * 0.05).astype(np.float32)
     t3 = (rng.standard_normal((N3, 256)) * 0.05).astype(np.float32)
+    t4 = (rng.standard_normal((N4, 256)) * 0.05).astype(np.float32)
+    tw = (rng.standard_normal((NW, 256)) * 0.05).astype(np.float32)
     t_lz = np.zeros((LZ_ROWS, 256), np.float32)
     t_ln = np.zeros((8, 256), np.float32)
-    a0, a1, a2, a3, alz, aln = (np.zeros_like(t) for t in
-                                (t0, t1, t2, t3, t_lz, t_ln))
+    a0, a1, a2, a3, a4, aw, alz, aln = (np.zeros_like(t) for t in
+                                        (t0, t1, t2, t3, t4, tw, t_lz, t_ln))
 
     raw = np.frombuffer(data, np.uint8)
     prev1, prev2, prev3 = raw[2:-1], raw[1:-2], raw[0:-3]
@@ -243,10 +283,12 @@ def train(data: bytes, lz_row: np.ndarray, lz_len: np.ndarray,
             a = prev1[sel].astype(np.int32)
             h2, h3 = h2_all[sel], h3_all[sel]
             lzr, lzb = lz_row[sel], lz_len[sel]
+            h4 = h4_all[sel]
+            w = w_all[sel]
             y = y_all[sel].astype(np.int64)
 
             logits = (t0[None, :] + t1[a] + t2[h2] + t3[h3]
-                      + t_lz[lzr] + t_ln[lzb])
+                      + t4[h4] + tw[w] + t_lz[lzr] + t_ln[lzb])
             logits -= logits.max(axis=1, keepdims=True)
             e = np.exp(logits)
             p = e / e.sum(axis=1, keepdims=True)
@@ -260,26 +302,29 @@ def train(data: bytes, lz_row: np.ndarray, lz_len: np.ndarray,
             adagrad_step(t1, a1, a, g, lr)
             adagrad_step(t2, a2, h2, g, lr)
             adagrad_step(t3, a3, h3, g, lr)
+            adagrad_step(t4, a4, h4, g, lr)
+            adagrad_step(tw, aw, w, g, lr)
             adagrad_step(t_lz, alz, lzr, g, lr)
             adagrad_step(t_ln, aln, lzb, g, lr)
-            # Row 0 / bucket 0 mean "no match" and must stay exactly zero so that
-            # offline features match the runtime feature (which skips the add).
+            # Row 0 / bucket 0 mean "no match"/"no order-4 context" and must stay
+            # exactly zero so that offline features match the runtime (which skips).
             t_lz[0] = 0.0
             t_ln[0] = 0.0
+            t4[0] = 0.0
 
         print(f"epoch {epoch}/{epochs}: train bpc {loss / len(perm):.4f} "
               f"({time.time() - t_start:.0f}s)  lz-sat {int((np.abs(t_lz) > 4.0).mean()*1000)/10:.1f}%",
               flush=True)
 
-    return t0, t1, t2, t3, t_lz, t_ln
+    return t0, t1, t2, t3, t4, tw, t_lz, t_ln
 
 
 # -------------------------------------------------------------- quantization ---
-def quantize(t0, t1, t2, t3, t_lz, t_ln):
+def quantize(t0, t1, t2, t3, t4, tw, t_lz, t_ln):
     """float nats -> integer logit units (1/SCALE nat)."""
     q = lambda t: np.clip(np.rint(t * SCALE), -127, 127).astype(np.int8)
     return (np.clip(np.rint(t0 * SCALE), -4096, 4096).astype(np.int16),
-            q(t1), q(t2), q(t3), q(t_lz), q(t_ln))
+            q(t1), q(t2), q(t3), q(t4), q(tw), q(t_lz), q(t_ln))
 
 
 def count_lut(mix: float) -> np.ndarray:
@@ -305,10 +350,11 @@ def prob_lut(temperature: float, length: int = EXP_LUT_LEN) -> np.ndarray:
 
 
 # --------------------------------------------------------------- evaluation ----
-def bpc_batched(data: bytes, tables, prob: np.ndarray, lz_row=None, lz_len=None) -> float:
+def bpc_batched(data: bytes, tables, prob: np.ndarray, lz_row=None, lz_len=None,
+                h4_all=None, w_all=None) -> float:
     """Static-model bit-rate (no adaptive counters), vectorised over 8192 symbols."""
     t0, t1, t2, t3 = tables[:4]
-    t_lz, t_ln = (tables[4], tables[5]) if len(tables) > 4 else (None, None)
+    t_lz, t_ln = (tables[6], tables[7]) if len(tables) > 7 else (None, None)
     raw = np.frombuffer(data, np.uint8)
     prev1, prev2, prev3 = raw[2:-1], raw[1:-2], raw[0:-3]
     y_all = raw[3:]
@@ -320,11 +366,15 @@ def bpc_batched(data: bytes, tables, prob: np.ndarray, lz_row=None, lz_len=None)
         sl = slice(start, start + step)
         a = prev1[sl].astype(np.int32)
         y = y_all[sl].astype(np.int64)
-        logits = (t0[None, :] + t1[a] + t2[h2_all[sl]] + t3[h3_all[sl]]).astype(np.int32)
+        logits = (t0[None, :] + t1[a] + t2[h2_all[sl]] + t3[h3_all[sl]]
+                  + tables[4][h4_all[sl]] + tables[5][w_all[sl]])
         if t_lz is not None and lz_row is not None:
             logits = logits + t_lz[lz_row[sl]] + t_ln[lz_len[sl]]
+        if np.issubdtype(np.asarray(t1).dtype, np.floating):
+            logits = np.rint(logits * SCALE)      # float tables: nats -> LUT units
         # logits are already in integer LUT units (1/SCALE nat); the prob table is
         # indexed by the *integer* distance from the max, exactly as at runtime.
+        logits = logits.astype(np.int32)
         delta = logits.max(axis=1, keepdims=True) - logits
         p = prob[np.minimum(delta, len(prob) - 1)]
         p = p / p.sum(axis=1, keepdims=True)
@@ -355,29 +405,38 @@ def main() -> None:
     print(f"corpus: code {len(code)/1e6:.1f} MB, prose {len(prose)/1e6:.1f} MB, "
           f"logs {len(logs)/1e6:.1f} MB (train {len(train_bytes)/1e6:.1f} MB)")
 
-    val_lz = {k: precompute_lz(v) for k, v in val.items()}
+    val_feat = {}
+    for k, v in val.items():
+        lz_row, lz_len = precompute_lz(v)
+        val_feat[k] = (lz_row, lz_len, order4_buckets(v), word_buckets(v))
     p1 = prob_lut(1.0)
 
     if args.mix_only:
         with np.load(args.out) as w:
-            qtab = (w["t0"], w["t1"], w["t2"], w["t3"], w["t_lz"], w["t_len"])
+            qtab = (w["t0"], w["t1"], w["t2"], w["t3"], w["t4"], w["t_word"],
+                    w["t_lz"], w["t_len"])
     else:
-        print("precomputing LZ match features ...", flush=True)
+        print("precomputing context features ...", flush=True)
         t0 = time.time()
         lz_row, lz_len = precompute_lz(train_bytes)
+        h4_all = order4_buckets(train_bytes)
+        w_all = word_buckets(train_bytes)
         print(f"  {len(lz_row)} positions in {time.time()-t0:.0f}s, "
               f"match rate {(lz_row > 0).mean()*100:.1f}%")
-        float_tables = train(train_bytes, lz_row, lz_len, args.epochs, args.batch, args.lr)
+        float_tables = train(train_bytes, lz_row, lz_len, h4_all, w_all,
+                             args.epochs, args.batch, args.lr)
         qtab = quantize(*float_tables)
         print("quantization check (bits/byte, static model only):")
         for k, v in val.items():
-            print(f"  {k:<6} float {bpc_batched(v, float_tables, p1, *val_lz[k]):.3f}  "
-                  f"int8 {bpc_batched(v, qtab, p1, *val_lz[k]):.3f}")
+            f = val_feat[k]
+            print(f"  {k:<6} float {bpc_batched(v, float_tables, p1, *f):.3f}  "
+                  f"int8 {bpc_batched(v, qtab, p1, *f):.3f}")
 
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
     if not args.mix_only:
         np.savez_compressed(args.out, t0=qtab[0], t1=qtab[1], t2=qtab[2], t3=qtab[3],
-                            t_lz=qtab[4], t_len=qtab[5], count_lut=count_lut(0.0),
+                            t4=qtab[4], t_word=qtab[5], t_lz=qtab[6], t_len=qtab[7],
+                            count_lut=count_lut(0.0),
                             exp_step_q20=np.int64(exp_step_q20(1.0)),
                             count_dtype=np.bytes_(COUNT_DTYPE))
 
@@ -433,7 +492,7 @@ def main() -> None:
 
     np.savez_compressed(
         args.out, t0=qtab[0], t1=qtab[1], t2=qtab[2], t3=qtab[3],
-        t_lz=qtab[4], t_len=qtab[5],
+        t4=qtab[4], t_word=qtab[5], t_lz=qtab[6], t_len=qtab[7],
         count_lut=count_lut(mix), mix=np.float32(mix),
         exp_step_q20=np.int64(exp_step_q20(temp)),
         temperature=np.float32(temp),
