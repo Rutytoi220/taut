@@ -395,6 +395,9 @@ def _send_chunks(
             if stop.is_set():
                 raise ProtocolError("connection closed by peer")
 
+    # Don't spin up more workers than there are chunks (small files stay fast).
+    if total_chunks is not None:
+        encode_workers = max(1, min(encode_workers, total_chunks))
     pool: Optional[cf.ProcessPoolExecutor] = None
     if encode_workers > 1:
         pool = make_pool(encode_workers)

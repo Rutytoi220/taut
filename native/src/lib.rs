@@ -35,7 +35,6 @@ use pyo3::prelude::*;
 
 const EXP_LUT_LEN: usize = 4096;
 const FREQ_ONE: u64 = 1 << 16;
-const CDF_TOTAL: u32 = 1 << 24;
 const LZ_TABLE_SIZE: usize = 1 << 12;
 const LZ_EMPTY: u16 = 0xFFFF;
 const LZ_MIN_LEN: usize = 4;
@@ -202,7 +201,7 @@ impl Model {
         for i in 0..n {
             let y = data[i] as usize;
             let (h2, h3) = self.context(b1, b2, b3);
-            let mut rows: [&[i8]; 8] = [&ZERO_ROW; 8];
+            let mut rows: [&[i8]; 7] = [&ZERO_ROW; 7];
             rows[0] = &self.t1[b1 * 256..b1 * 256 + 256];
             rows[1] = &self.t2[h2 * 256..h2 * 256 + 256];
             rows[2] = &self.t3[h3 * 256..h3 * 256 + 256];
@@ -277,7 +276,7 @@ impl Model {
 
         for i in 0..n {
             let (h2, h3) = self.context(b1, b2, b3);
-            let mut rows: [&[i8]; 8] = [&ZERO_ROW; 8];
+            let mut rows: [&[i8]; 7] = [&ZERO_ROW; 7];
             rows[0] = &self.t1[b1 * 256..b1 * 256 + 256];
             rows[1] = &self.t2[h2 * 256..h2 * 256 + 256];
             rows[2] = &self.t3[h3 * 256..h3 * 256 + 256];
@@ -381,7 +380,7 @@ impl Model {
     /// PAQ-style match feature; fills the two optional int8 rows.
     #[inline(always)]
     fn lz_rows<'a>(&'a self, data: &[u8], i: usize, tab: &mut [u16],
-                  rows: &mut [&'a [i8]; 8]) {
+                  rows: &mut [&'a [i8]; 7]) {
         let h = lz_hash(data, i);
         let p = tab[h] as usize;
         if p != LZ_EMPTY as usize
@@ -406,7 +405,7 @@ impl Model {
 
     /// `E0 + sum(rows)` in exact i16 wrapping arithmetic.
     #[inline(always)]
-    fn accumulate(&self, logits: &mut [i16; 256], rows: &[&[i8]; 8]) {
+    fn accumulate(&self, logits: &mut [i16; 256], rows: &[&[i8]; 7]) {
         if self.use_avx2 {
             // SAFETY: `use_avx2` is only true when the CPU reports AVX2.
             unsafe { accumulate_avx2(logits, &self.t0, rows) }
@@ -457,24 +456,33 @@ impl Model {
         for &f in freqs.iter() {
             total += f as u64;
         }
-        let recip: u64 = (1u64 << 32) / total;
+        let recip: u32 = ((1u64 << 32) / total) as u32;
 
         let mut norm = [0u32; 256];
-        let mut sum: u64 = 0;
+        let mut sum: u64;
         let mut argmax = 0usize;
         let mut best = 0u32;
-        for j in 0..256 {
-            let mut v = ((freqs[j] as u64 * recip) >> 16) as u32;
-            if v == 0 {
-                v = 1;
+        if self.use_avx2 {
+            // SAFETY: `use_avx2` is only true when the CPU reports AVX2.
+            sum = unsafe { normalize_avx2(freqs, recip, &mut norm) };
+        } else {
+            sum = 0;
+            for j in 0..256 {
+                let mut v = ((freqs[j] as u64 * recip as u64) >> 16) as u32;
+                if v == 0 {
+                    v = 1;
+                }
+                norm[j] = v;
+                sum += v as u64;
             }
-            norm[j] = v;
-            sum += v as u64;
-            if v > best {
-                best = v;
+        }
+        for j in 0..256 {
+            if norm[j] > best {
+                best = norm[j];
                 argmax = j;
             }
         }
+
         // Fix the rounding residual (deterministic: the first maximum, matching
         // numpy.argmax in the Python backend).  A negative residual (clamping small
         // symbols to 1 overshot) is taken back from symbols that have room, in index
@@ -495,23 +503,18 @@ impl Model {
             }
         }
 
-        // cdf[j] = (P_j << 8) - ceil(P_j / 256) + j, with cdf[0] = 0 and
-        // cdf[256] == 2^24. Deltas are what `constriction` wants.
-        let mut p: u32 = 0;
-        let mut prev: u32 = 0;
-        for j in 0..256 {
-            p += norm[j];                                       // P_{j+1}
-            let c = (p << 8) - ((p + 255) >> 8) + (j as u32 + 1);
-            deltas[j] = c - prev;
-            prev = c;
+        if self.use_avx2 {
+            // SAFETY: as above.
+            unsafe { cdf_from_norm_avx2(&norm, deltas) }
+        } else {
+            cdf_from_norm_scalar(&norm, deltas)
         }
-        debug_assert_eq!(prev, CDF_TOTAL);
     }
 }
 
 // ---------------------------------------------------------------- SIMD kernels --
 #[inline(always)]
-fn accumulate_scalar(logits: &mut [i16; 256], t0: &[i16], rows: &[&[i8]; 8]) {
+fn accumulate_scalar(logits: &mut [i16; 256], t0: &[i16], rows: &[&[i8]; 7]) {
     for j in 0..256 {
         let mut v = t0[j];
         for r in rows {
@@ -524,7 +527,7 @@ fn accumulate_scalar(logits: &mut [i16; 256], t0: &[i16], rows: &[&[i8]; 8]) {
 /// AVX2: 16 int8 -> 16 int16 per instruction, eight rows accumulated in registers.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn accumulate_avx2(logits: &mut [i16; 256], t0: &[i16], rows: &[&[i8]; 8]) {
+unsafe fn accumulate_avx2(logits: &mut [i16; 256], t0: &[i16], rows: &[&[i8]; 7]) {
     use std::arch::x86_64::*;
     let mut j = 0usize;
     while j < 256 {
@@ -539,7 +542,7 @@ unsafe fn accumulate_avx2(logits: &mut [i16; 256], t0: &[i16], rows: &[&[i8]; 8]
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-unsafe fn accumulate_avx2(logits: &mut [i16; 256], t0: &[i16], rows: &[&[i8]; 8]) {
+unsafe fn accumulate_avx2(logits: &mut [i16; 256], t0: &[i16], rows: &[&[i8]; 7]) {
     accumulate_scalar(logits, t0, rows)
 }
 
@@ -560,6 +563,99 @@ unsafe fn quantize_avx2(logits: &[i16; 256], mx: i16, freq_lut: &[u32], freqs: &
         _mm256_storeu_si256(freqs.as_mut_ptr().add(j) as *mut __m256i, g);
         j += 8;
     }
+}
+
+/// cdf[i] = (P_i << 8) - ((P_i + 255) >> 8) + i, deltas[i] = cdf[i+1] - cdf[i].
+#[inline(always)]
+fn cdf_from_norm_scalar(norm: &[u32; 256], deltas: &mut [u32; 256]) {
+    let mut p: u32 = 0;
+    let mut prev: u32 = 0;
+    for j in 0..256 {
+        p += norm[j];
+        let c = (p << 8) - ((p + 255) >> 8) + (j as u32 + 1);
+        deltas[j] = c - prev;
+        prev = c;
+    }
+}
+
+/// AVX2 normalisation: `max(1, (freq * recip) >> 16)`, returning the sum.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn normalize_avx2(freqs: &[u32; 256], recip: u32, norm: &mut [u32; 256]) -> u64 {
+    use std::arch::x86_64::*;
+    let rv = _mm256_set1_epi64x(recip as i64);
+    let ones = _mm256_set1_epi32(1);
+    let mut acc = _mm256_setzero_si256();
+    let mut j = 0usize;
+    while j < 256 {
+        let v = _mm256_loadu_si256(freqs.as_ptr().add(j) as *const __m256i);
+        // 32x32 -> 64 multiply for even/odd 32-bit lanes, then shift back to 32 bits.
+        let even = _mm256_srli_epi64::<16>(_mm256_mul_epu32(v, rv));
+        let odd = _mm256_srli_epi64::<16>(_mm256_mul_epu32(_mm256_srli_epi64::<32>(v), rv));
+        let packed = _mm256_blend_epi32::<0b1010_1010>(even, _mm256_slli_epi64::<32>(odd));
+        let out = _mm256_max_epu32(packed, ones);
+        _mm256_storeu_si256(norm.as_mut_ptr().add(j) as *mut __m256i, out);
+        acc = _mm256_add_epi32(acc, out);
+        j += 8;
+    }
+    // horizontal sum of the 8 x u32 accumulators
+    let lo = _mm256_castsi256_si128(acc);
+    let hi = _mm256_extracti128_si256::<1>(acc);
+    let s128 = _mm_add_epi32(lo, hi);
+    let s64 = _mm_add_epi32(s128, _mm_shuffle_epi32::<0b01_00_11_10>(s128));
+    let s32 = _mm_add_epi32(s64, _mm_shuffle_epi32::<0b00_01_00_01>(s64));
+    _mm_cvtsi128_si32(s32) as u32 as u64
+}
+
+/// AVX2 CDF: 8-lane prefix sum (Hillis-Steele + 128-bit lane carry) then the
+/// fixed-point formula, all exact integer arithmetic.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn cdf_from_norm_avx2(norm: &[u32; 256], deltas: &mut [u32; 256]) {
+    use std::arch::x86_64::*;
+    let mut carry: u32 = 0;          // running total P_j
+    let mut last_c: u32 = 0;         // c_{j-1}
+    let rot: __m256i = _mm256_setr_epi32(7, 0, 1, 2, 3, 4, 5, 6);
+    let mut j = 0usize;
+    while j < 256 {
+        let v = _mm256_loadu_si256(norm.as_ptr().add(j) as *const __m256i);
+        let mut pfx = _mm256_add_epi32(v, _mm256_slli_si256::<4>(v));
+        pfx = _mm256_add_epi32(pfx, _mm256_slli_si256::<8>(pfx));
+        // add the low 128-bit half's total to the high half
+        let lo = _mm256_castsi256_si128(pfx);
+        let lo_total = _mm_shuffle_epi32::<0b11_11_11_11>(lo);
+        let hi = _mm_add_epi32(_mm256_extracti128_si256::<1>(pfx), lo_total);
+        pfx = _mm256_inserti128_si256::<1>(pfx, hi);
+        // add the running carry (P before this block)
+        pfx = _mm256_add_epi32(pfx, _mm256_set1_epi32(carry as i32));
+
+        let idx = _mm256_setr_epi32(j as i32 + 1, j as i32 + 2, j as i32 + 3, j as i32 + 4,
+                                    j as i32 + 5, j as i32 + 6, j as i32 + 7, j as i32 + 8);
+        let c = _mm256_add_epi32(
+            _mm256_sub_epi32(_mm256_slli_epi32::<8>(pfx),
+                             _mm256_srli_epi32::<8>(_mm256_add_epi32(pfx, _mm256_set1_epi32(255)))),
+            idx,
+        );
+        // prev lane values: [last_c, c0, c1, ..., c6]
+        let perm = _mm256_permutevar8x32_epi32(c, rot);
+        let prev = _mm256_blend_epi32::<0b0000_0001>(perm, _mm256_set1_epi32(last_c as i32));
+        _mm256_storeu_si256(deltas.as_mut_ptr().add(j) as *mut __m256i,
+                            _mm256_sub_epi32(c, prev));
+
+        carry = _mm256_extract_epi32::<7>(pfx) as u32;
+        last_c = _mm256_extract_epi32::<7>(c) as u32;
+        j += 8;
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+unsafe fn normalize_avx2(_freqs: &[u32; 256], _recip: u32, _norm: &mut [u32; 256]) -> u64 {
+    unreachable!()
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+unsafe fn cdf_from_norm_avx2(norm: &[u32; 256], deltas: &mut [u32; 256]) {
+    cdf_from_norm_scalar(norm, deltas)
 }
 
 #[cfg(not(target_arch = "x86_64"))]

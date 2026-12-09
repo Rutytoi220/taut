@@ -468,7 +468,7 @@ def main() -> None:
         len(c) for c in corpus["logs"])
     for temp in (1.0, 1.3, 1.7, 2.2):
         for mix in (0.0, 0.5, 0.75, 1.0, 1.5):
-            model.prob_lut = prob_lut(temp)
+            model.prob_freqs = codec.exp_lut(exp_step_q20(temp))[0]
             model.count_lut = count_lut(mix)
             r = {k: measure(v) for k, v in corpus.items()}
             rows.append((mix, temp, r))
@@ -479,10 +479,10 @@ def main() -> None:
         # Weighted towards the structured/plain-text cases, with a hard requirement
         # that repetitive data collapses (the LZ feature must actually work).
         penalty = 0.0
-        if r["logs"] > 1.5:
+        if r["logs"] > 1.5:                      # must beat zstd on structured logs
             penalty += 2.0 * (r["logs"] - 1.5)
-        if r["repeat"] > 0.5:
-            penalty += 2.0 * (r["repeat"] - 0.5)
+        if r["repeat"] > 1.5:                    # pathological repeats go to zstd
+            penalty += 2.0 * (r["repeat"] - 1.5)
         return 0.35 * r["code"] + 0.30 * r["prose"] + 0.35 * r["logs"] + penalty
 
     mix, temp, best = min(rows, key=lambda row: score(row[2]))

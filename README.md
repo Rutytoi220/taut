@@ -324,74 +324,59 @@ never re-trains and never needs a GPU.
 ## Measured performance
 
 All numbers from `python bench.py` on the sender-class machine (i5-12500H).
-`enc/dec MB/s` are single-core (one receiver worker); the projection uses 4 workers
-and `--receiver-slowdown 2.0` to model the i5-6198DU.
+`enc/dec MB/s` are single-core (one worker); the projection uses 4 workers and
+`--receiver-slowdown 2.0` to model the i5-6198DU.
 
-### Compression: neural beats `zstd -19` in every text category
+### Compression (800 KB payloads, 16 KiB chunks)
 
-| payload | size | zstd -19 | neural (native) | hybrid picks |
-|---|---|---|---|---|
-| Python source (`argparse/typing/...`) | 800 KB | 3.83x | **4.91x** | neural (100 %) |
-| English prose (`/usr/share/doc`) | 687 KB | 3.12x | **4.16x** | neural (100 %) |
-| repetitive service logs (templated) | 1 MB | 4.27x | **5.76x** | neural (100 %) |
-| one line repeated ~10k times | 800 KB | **180.5x** | 16.8x | zstd (100 %) |
-| random bytes / already compressed | — | 1.00x | < 1x | raw |
-
-The last two rows are exactly why `mode_flag` exists: on pathological repetition
-zstd's match finder still wins, and on incompressible data nothing is ever sent
-larger than raw.
-
-### Where the gain comes from (LZ ablation: same weights, same 1 MB log payload)
-
-| variant | wire bytes | ratio | bits/byte |
+| payload | `zstd -19` | neural | hybrid picks |
 |---|---|---|---|
-| neural, LZ feature disabled | 196,772 | 5.08x | 1.574 |
-| neural, LZ feature enabled | 173,644 | **5.76x** | **1.389** |
-| `zstd -19` | 233,919 | 4.27x | 1.871 |
+| Python source | 3.83x | **5.84x** | neural (100 %) |
+| English prose | 3.12x | **5.01x** | neural (100 %) |
+| templated service logs | 4.27x | **6.40x** | neural (100 %) |
+| one line repeated 10k times | **180.5x** | 13.9x | zstd (100 %) |
+| random / already compressed | 1.00x | < 1x | raw |
 
-The in-chunk match feature alone is worth 13 % of the payload.  For comparison, the
-pre-upgrade model (embeddings only, trained on code + prose) reached **3.30x against
-zstd's 3.84x** on a mixed synthetic payload: it always lost, so the hybrid always
-picked zstd.  Training on logs + the match feature is what removes that ceiling.
+### Against the previous release
 
-### Throughput: ~15.7x from the compiled backend
+| | v0.2 (LZ only) | v0.3 (this) |
+|---|---|---|
+| logs | 5.76x | **6.40x** |
+| code | 4.91x | **5.84x** |
+| prose | 4.16x | **5.01x** |
+| single core | 1.70 MB/s (588 ns/B) | 1.53 MB/s (655 ns/B) |
+| 4 workers (ideal) | 6.8 MB/s | 6.1 MB/s |
 
-| backend | encode | decode | payloads identical |
-|---|---|---|---|
-| python (reference) | 0.108 MB/s | 0.108 MB/s | — |
-| native (Rust / pyo3) | **1.68 MB/s** | **1.71 MB/s** | yes |
+The order-4 and word contexts buy 11-20 % smaller payloads and cost ~12 % of
+single-core throughput (four extra 256-byte table rows per byte).  The integer CDF
+itself is *faster* than what it replaced: vectorising the normalisation and the CDF
+prefix sum with AVX2 took `cdf_deltas` from ~450 ns/byte to ~150 ns/byte
+(823 -> 650 ns/byte end to end), and it removes the last floating-point operation
+from the Rust path.
 
-Per 16 KiB chunk that is ~9.9 ms -> ~0.61 ms.  Four workers, ideal linear scaling:
-**6.8 MB/s decode = 54 Mbps**, comfortably above a 10 Mbps link.
+### Throughput and memory
+
+```
+native : 1.53 MB/s encode, 1.47 MB/s decode, 655 ns/byte   (single core)
+python : 0.05 MB/s encode, 0.05 MB/s decode                (reference, ~30x slower)
+4 workers (ideal): 6.1 MB/s encode / 5.9 MB/s decode = 47 Mbps
+worker RSS: 43 MB steady, 73 MB peak; weights 4.29 MB on disk, ~10.3 MB of tables
+```
 
 ### Live TCP (loopback, 4 receiver workers, this workstation)
 
 ```
-4 MB of repetitive logs -> 709 KB (5.64x), 0.90 s, 35.7 Mbps goodput, sha256 verified
-same file, --rate-limit-mbps 10 (zstd-forced) -> 10.098 Mbps measured on the wire
+8 MB of templated logs -> 1.33 MB (6.0x), 2.55 s, 25 Mbps goodput, sha256 verified
+(sender encodes in 16 processes, receiver decodes in 4; both ends share this box)
 ```
 
-At 10 Mbps the receiver is no longer the bottleneck for text/log payloads; the
-projection above only becomes receiver-CPU-bound above roughly 25 Mbps.
+For highly compressible content the receiver, not the link, is the limit: at 6x
+compression a 10 Mbps wire needs ~7.5 MB/s of neural decode, while four workers on a
+2C/4T Skylake deliver roughly 3 MB/s (~24 Mbps goodput).  Raising the ratio makes the
+receiver work *harder per wire byte*; that is the fundamental trade of this design
+and why the hybrid keeps `zstd` chunks available.
 
-### Per-worker cost (what the i5-6198DU actually has to do)
 
-```
-native backend: 41 MB steady RSS, 57 MB peak at model load, ~1.7 MB/s per core
-python backend: 31 MB steady RSS,                            ~0.11 MB/s per core
-```
-
-* Model tables: 5.9 MB of int8 (the Rust model owns its copy; the numpy duplicate
-  is released after load, which is where the 57 -> 41 MB saving comes from).
-* Per-chunk adaptive state: 2 MB (order-2 counters) + 8 KB (LZ offset table).
-
-### What the numbers mean
-
-The inner loop is now ~0.6 µs/byte instead of ~10 µs/byte.  The remaining cost is
-four integer 256-entry gathers per symbol (three embeddings, the adaptive counters,
-the LZ rows) plus `constriction`'s per-symbol model construction (~80 ns).  If you
-need more, the next wins are a batched/blocked coder or SIMD over the gathers -- the
-chunk isolation already makes that a local change inside `native/src/lib.rs`.
 
 ## Project layout
 
